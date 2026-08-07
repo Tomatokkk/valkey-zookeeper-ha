@@ -1,0 +1,391 @@
+#include "server.h"
+#include "ae.h"
+#include "zk_adapter.h"
+#include "zk_election.h"
+#include "zk_leader_state.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <zookeeper/zookeeper.h>
+
+typedef enum zkhaAdapterEventType {
+    ZKHA_EVENT_CONNECTING = 0,
+    ZKHA_EVENT_ROLE,
+    ZKHA_EVENT_ERROR
+} zkhaAdapterEventType;
+
+typedef struct zkhaAdapterEvent {
+    zkhaAdapterEventType type;
+    uint64_t session_generation;
+    unsigned long long session_id;
+    zkhaRole role;
+    int zk_error;
+    char election_node[512];
+    char leader_node_id[128];
+    char leader_host[256];
+    int leader_port;
+    char message[256];
+    struct zkhaAdapterEvent *next;
+} zkhaAdapterEvent;
+
+typedef struct zkhaAdapterState {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    pthread_mutex_t event_mutex;
+    int pipefd[2];
+    int started;
+    int stopping;
+    int recheck;
+    int session_invalid;
+    zhandle_t *zh;
+    uint64_t session_generation;
+    char self_path[512];
+    zkhaAdapterEvent *event_head;
+    zkhaAdapterEvent *event_tail;
+} zkhaAdapterState;
+
+static zkhaAdapterState adapter;
+
+static void postEvent(zkhaAdapterEvent *event) {
+    pthread_mutex_lock(&adapter.event_mutex);
+    if (adapter.event_tail)
+        adapter.event_tail->next = event;
+    else
+        adapter.event_head = event;
+    adapter.event_tail = event;
+    pthread_mutex_unlock(&adapter.event_mutex);
+    char byte = 'z';
+    ssize_t ignored = write(adapter.pipefd[1], &byte, 1);
+    UNUSED(ignored);
+}
+
+static void postConnecting(uint64_t generation, unsigned long long session_id) {
+    zkhaAdapterEvent *event = zcalloc(sizeof(*event));
+    event->type = ZKHA_EVENT_CONNECTING;
+    event->session_generation = generation;
+    event->session_id = session_id;
+    postEvent(event);
+}
+
+static void postError(uint64_t generation, int rc, const char *message) {
+    zkhaAdapterEvent *event = zcalloc(sizeof(*event));
+    event->type = ZKHA_EVENT_ERROR;
+    event->session_generation = generation;
+    event->zk_error = rc;
+    snprintf(event->message, sizeof(event->message), "%s", message);
+    postEvent(event);
+}
+
+static void postRole(uint64_t generation, const zkhaElectionResult *result) {
+    zkhaAdapterEvent *event = zcalloc(sizeof(*event));
+    event->type = ZKHA_EVENT_ROLE;
+    event->session_generation = generation;
+    event->role = result->is_leader ? ZK_ROLE_LEADER : ZK_ROLE_FOLLOWER;
+    snprintf(event->election_node, sizeof(event->election_node), "%s", result->election_node);
+    snprintf(event->leader_node_id, sizeof(event->leader_node_id), "%s", result->leader_node_id);
+    snprintf(event->leader_host, sizeof(event->leader_host), "%s", result->leader_host);
+    event->leader_port = result->leader_port;
+    postEvent(event);
+}
+
+static void wakeWorker(int invalid) {
+    pthread_mutex_lock(&adapter.mutex);
+    adapter.recheck = 1;
+    if (invalid) adapter.session_invalid = 1;
+    pthread_cond_signal(&adapter.cond);
+    pthread_mutex_unlock(&adapter.mutex);
+}
+
+static int invalidateWorkerSession(void) {
+    pthread_mutex_lock(&adapter.mutex);
+    int first = !adapter.session_invalid;
+    adapter.recheck = 1;
+    adapter.session_invalid = 1;
+    pthread_cond_signal(&adapter.cond);
+    pthread_mutex_unlock(&adapter.mutex);
+    return first;
+}
+
+static int isCurrentHandle(zhandle_t *zh) {
+    int current;
+    pthread_mutex_lock(&adapter.mutex);
+    current = !adapter.stopping && adapter.zh == zh;
+    pthread_mutex_unlock(&adapter.mutex);
+    return current;
+}
+
+static void sessionWatcher(zhandle_t *zh, int type, int state, const char *path, void *watcherCtx) {
+    UNUSED(path);
+    UNUSED(watcherCtx);
+    if (type != ZOO_SESSION_EVENT || !isCurrentHandle(zh)) return;
+    if (state == ZOO_CONNECTED_STATE) {
+        wakeWorker(0);
+    } else {
+        /* Fail closed from the ZooKeeper callback thread. No Valkey main-thread
+         * object is touched here; the gate is atomic. */
+        if (invalidateWorkerSession()) zkhaInvalidateSessionFromAnyThread();
+    }
+}
+
+static void predecessorWatcher(zhandle_t *zh, int type, int state, const char *path, void *watcherCtx) {
+    UNUSED(state);
+    UNUSED(path);
+    UNUSED(watcherCtx);
+    if (!isCurrentHandle(zh)) return;
+    if (type == ZOO_DELETED_EVENT || type == ZOO_CHANGED_EVENT) wakeWorker(0);
+}
+
+/* Bump our ephemeral node version after every election evaluation. Successors
+ * watch only their immediate predecessor, so this propagates a new leader
+ * endpoint down the candidate chain without creating a herd on the leader. */
+static int notifySuccessor(zhandle_t *zh, const char *self_path) {
+    char data[1024];
+    int data_len = sizeof(data);
+    int rc = zoo_get(zh, self_path, 0, data, &data_len, NULL);
+    if (rc != ZOK) return rc;
+    return zoo_set(zh, self_path, data, data_len, -1);
+}
+
+static int waitWorker(long milliseconds) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += milliseconds / 1000;
+    ts.tv_nsec += (milliseconds % 1000) * 1000000;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&adapter.mutex);
+    if (!adapter.stopping && !adapter.recheck && !adapter.session_invalid)
+        pthread_cond_timedwait(&adapter.cond, &adapter.mutex, &ts);
+    int stopping = adapter.stopping;
+    adapter.recheck = 0;
+    pthread_mutex_unlock(&adapter.mutex);
+    return stopping;
+}
+
+static int waitElection(int *triggered) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 1;
+    pthread_mutex_lock(&adapter.mutex);
+    if (!adapter.stopping && !adapter.recheck && !adapter.session_invalid)
+        pthread_cond_timedwait(&adapter.cond, &adapter.mutex, &ts);
+    int stopping = adapter.stopping;
+    *triggered = adapter.recheck || adapter.session_invalid;
+    adapter.recheck = 0;
+    pthread_mutex_unlock(&adapter.mutex);
+    return stopping;
+}
+
+static int sessionInvalid(void) {
+    int invalid;
+    pthread_mutex_lock(&adapter.mutex);
+    invalid = adapter.session_invalid;
+    pthread_mutex_unlock(&adapter.mutex);
+    return invalid;
+}
+
+static void *adapterWorker(void *unused) {
+    UNUSED(unused);
+    while (1) {
+        pthread_mutex_lock(&adapter.mutex);
+        if (adapter.stopping) {
+            pthread_mutex_unlock(&adapter.mutex);
+            break;
+        }
+        adapter.session_invalid = 0;
+        uint64_t generation = ++adapter.session_generation;
+        pthread_mutex_unlock(&adapter.mutex);
+
+        postConnecting(generation, 0);
+        zhandle_t *zh = zookeeper_init(server.zk_connect, sessionWatcher, server.zk_session_timeout_ms, NULL, NULL, 0);
+        if (!zh) {
+            postError(generation, ZSYSTEMERROR, "zookeeper_init failed");
+            if (waitWorker(server.zk_forward_reconnect_delay_ms)) break;
+            continue;
+        }
+        pthread_mutex_lock(&adapter.mutex);
+        adapter.zh = zh;
+        pthread_mutex_unlock(&adapter.mutex);
+
+        while (!sessionInvalid() && zoo_state(zh) != ZOO_CONNECTED_STATE) {
+            if (waitWorker(250)) goto stop;
+        }
+        if (sessionInvalid()) goto next_session;
+
+        const clientid_t *client_id = zoo_client_id(zh);
+        postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
+        int rc = zkhaEnsureElectionPath(zh, server.zk_election_path);
+        if (rc != ZOK) {
+            postError(generation, rc, "unable to create election path");
+            if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+            goto next_session;
+        }
+        adapter.self_path[0] = '\0';
+
+        while (!sessionInvalid()) {
+            if (zoo_state(zh) != ZOO_CONNECTED_STATE) {
+                postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
+                if (waitWorker(250)) goto stop;
+                continue;
+            }
+            if (!adapter.self_path[0]) {
+                rc = zkhaCreateElectionNode(zh, adapter.self_path, sizeof(adapter.self_path));
+                if (rc != ZOK) {
+                    postError(generation, rc, "unable to create ephemeral sequential election node");
+                    if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                    continue;
+                }
+            }
+
+            zkhaElectionResult result;
+            rc = zkhaRunElection(zh, adapter.self_path, &result);
+            if (rc == ZNONODE) {
+                adapter.self_path[0] = '\0';
+                continue;
+            }
+            if (rc != ZOK) {
+                postError(generation, rc, "election evaluation failed");
+                if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                continue;
+            }
+
+            if (!result.is_leader) {
+                char predecessor_data[1024];
+                int predecessor_data_len = sizeof(predecessor_data);
+                rc = zoo_wget(zh, result.predecessor, predecessorWatcher, NULL, predecessor_data,
+                              &predecessor_data_len, NULL);
+                if (rc == ZNONODE) continue; /* predecessor vanished before watch registration */
+                if (rc != ZOK) {
+                    postError(generation, rc, "unable to watch predecessor");
+                    if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                    continue;
+                }
+            }
+            rc = notifySuccessor(zh, adapter.self_path);
+            if (rc == ZNONODE) {
+                adapter.self_path[0] = '\0';
+                continue;
+            }
+            if (rc != ZOK) {
+                postError(generation, rc, "unable to notify successor after election evaluation");
+                if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                continue;
+            }
+            postRole(generation, &result);
+
+            /* Do not re-register the one-shot predecessor watch in a polling
+             * loop. Periodically verify only our own ephemeral node and stay
+             * parked until a watcher/session event requests a fresh election. */
+            while (!sessionInvalid()) {
+                int triggered = 0;
+                if (waitElection(&triggered)) goto stop;
+                rc = zoo_exists(zh, adapter.self_path, 0, NULL);
+                if (rc == ZNONODE) {
+                    adapter.self_path[0] = '\0';
+                    break;
+                }
+                if (rc != ZOK || triggered) break;
+            }
+        }
+
+    next_session:
+        pthread_mutex_lock(&adapter.mutex);
+        if (adapter.zh == zh) adapter.zh = NULL;
+        pthread_mutex_unlock(&adapter.mutex);
+        zookeeper_close(zh);
+        adapter.self_path[0] = '\0';
+        if (waitWorker(server.zk_forward_reconnect_delay_ms)) break;
+        continue;
+
+    stop:
+        pthread_mutex_lock(&adapter.mutex);
+        if (adapter.zh == zh) adapter.zh = NULL;
+        pthread_mutex_unlock(&adapter.mutex);
+        zookeeper_close(zh);
+        break;
+    }
+    return NULL;
+}
+
+static void adapterPipeReadable(struct aeEventLoop *eventLoop, int fd, void *clientData, int mask) {
+    UNUSED(eventLoop);
+    UNUSED(clientData);
+    UNUSED(mask);
+    char buf[256];
+    while (read(fd, buf, sizeof(buf)) > 0) {}
+
+    while (1) {
+        pthread_mutex_lock(&adapter.event_mutex);
+        zkhaAdapterEvent *event = adapter.event_head;
+        if (event) {
+            adapter.event_head = event->next;
+            if (!adapter.event_head) adapter.event_tail = NULL;
+        }
+        pthread_mutex_unlock(&adapter.event_mutex);
+        if (!event) break;
+
+        if (event->type == ZKHA_EVENT_CONNECTING) {
+            zkhaSetConnecting(event->session_generation, event->session_id);
+            serverLog(LL_NOTICE,
+                      "ZooKeeperHA connecting: node_id=%s session_generation=%llu session_id=%llu connect=%s",
+                      server.zk_node_id, (unsigned long long)event->session_generation, event->session_id,
+                      server.zk_connect);
+        } else if (event->type == ZKHA_EVENT_ROLE) {
+            zkhaSetRole(event->role, event->session_generation, event->election_node, event->leader_node_id,
+                        event->leader_host, event->leader_port);
+        } else {
+            serverLog(LL_WARNING,
+                      "ZooKeeperHA adapter error: node_id=%s session_generation=%llu zk_error=%d message=%s",
+                      server.zk_node_id, (unsigned long long)event->session_generation, event->zk_error,
+                      event->message);
+        }
+        zfree(event);
+    }
+}
+
+int zkhaAdapterStart(void) {
+    memset(&adapter, 0, sizeof(adapter));
+    adapter.pipefd[0] = adapter.pipefd[1] = -1;
+    pthread_mutex_init(&adapter.mutex, NULL);
+    pthread_mutex_init(&adapter.event_mutex, NULL);
+    pthread_cond_init(&adapter.cond, NULL);
+    if (pipe(adapter.pipefd) == -1) return C_ERR;
+    fcntl(adapter.pipefd[0], F_SETFL, fcntl(adapter.pipefd[0], F_GETFL) | O_NONBLOCK);
+    fcntl(adapter.pipefd[1], F_SETFL, fcntl(adapter.pipefd[1], F_GETFL) | O_NONBLOCK);
+    if (aeCreateFileEvent(server.el, adapter.pipefd[0], AE_READABLE, adapterPipeReadable, NULL) == AE_ERR)
+        return C_ERR;
+    zoo_set_debug_level(ZOO_LOG_LEVEL_WARN);
+    if (pthread_create(&adapter.thread, NULL, adapterWorker, NULL) != 0) return C_ERR;
+    adapter.started = 1;
+    return C_OK;
+}
+
+void zkhaAdapterShutdown(void) {
+    if (!adapter.started) return;
+    pthread_mutex_lock(&adapter.mutex);
+    adapter.stopping = 1;
+    pthread_cond_signal(&adapter.cond);
+    pthread_mutex_unlock(&adapter.mutex);
+    pthread_join(adapter.thread, NULL);
+    aeDeleteFileEvent(server.el, adapter.pipefd[0], AE_READABLE);
+    close(adapter.pipefd[0]);
+    close(adapter.pipefd[1]);
+    adapter.pipefd[0] = adapter.pipefd[1] = -1;
+    pthread_mutex_lock(&adapter.event_mutex);
+    while (adapter.event_head) {
+        zkhaAdapterEvent *event = adapter.event_head;
+        adapter.event_head = event->next;
+        zfree(event);
+    }
+    adapter.event_tail = NULL;
+    pthread_mutex_unlock(&adapter.event_mutex);
+    adapter.started = 0;
+    serverLog(LL_NOTICE, "ZooKeeperHA adapter stopped: node_id=%s", server.zk_node_id);
+}

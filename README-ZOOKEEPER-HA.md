@@ -1,0 +1,134 @@
+# Valkey 8.1.9 + ZooKeeper 3.8.4 主备抢主与写转发
+
+这是原生 Valkey 8.1.9 的可选编译功能。ZooKeeper 只提供 Leader 选举、Leader 元数据、Session 管理和变更通知；它不复制 Valkey 数据，也不提供多数派日志提交。
+
+## 工作方式
+
+每个节点在 `/valkey/leader` 下创建 `EPHEMERAL | SEQUENCE` 节点。序号最小者成为 ZooKeeper Leader；Follower 只对自己的前驱节点注册一次性数据 watch。角色重新计算后节点会更新自身临时节点的版本，使新 Leader endpoint 沿前驱链逐级传播，避免所有 Follower 同时监听 Leader。任何断连、Session 过期、选举节点丢失、endpoint 不可确认或 shutdown 都先关闭原子 write gate。
+
+Leader 的普通写命令走原生本地执行路径。Follower 根据 Valkey 8.1.9 的 `CMD_WRITE` 标志识别写命令，把 `argc/argv` 编码成完整 RESP 请求，通过异步 TCP 连接池 Batch/Pipeline 到 Leader。每个客户端固定映射到一条连接，响应按连接 FIFO 返回。Pending 只保存客户端 ID；客户端提前断开后响应被安全丢弃。
+
+## 一致性边界
+
+- `zk-replication-mode disabled`：只做选主、fencing 和请求转发。Leader 切换后不保证新 Leader 拥有旧 Leader 的数据。
+- `zk-replication-mode valkey-replica`：ZooKeeper Leader 调用原生接口成为 Valkey primary，Follower 跟随当前 Leader。Valkey 复制仍是异步复制，故障时存在 RPO 窗口。
+- 本方案不是 Raft，不保证零 RPO，不提供强一致读，也没有多数派日志 commit。
+- `zk-forward-reads no` 时，Follower 普通读默认读本地数据；在复制模式下可能读到旧数据。
+
+## 构建
+
+准备 Linux、C 编译器、Autoconf/Automake/Libtool、JDK、Maven，以及压缩包旁的 `zookeeper-release-3.8.4` 源码目录：
+
+```bash
+chmod +x scripts/zk/*.sh scripts/zkha/*.sh tests/zkha/*.sh
+scripts/zk/build_zookeeper_3.8.4.sh
+make BUILD_ZK_HA=yes MALLOC=libc \
+  ZKHA_CFLAGS="-I$PWD/.zk/install/include" \
+  ZKHA_LIBS="-L$PWD/.zk/install/lib -Wl,-rpath,$PWD/.zk/install/lib -lzookeeper_mt" \
+  -j"$(nproc)"
+```
+
+`BUILD_ZK_HA=no`（默认）不编译任何 ZooKeeper 文件，也不链接 `libzookeeper_mt`。启用时 Makefile 会分别检查 ZooKeeper 头文件和多线程库，并在缺失时给出明确错误。
+
+## 启动三节点
+
+```bash
+scripts/zk/start_zookeeper.sh
+export LD_LIBRARY_PATH="$PWD/.zk/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+scripts/zkha/start_nodes.sh
+scripts/zkha/show_roles.sh
+```
+
+直接查询：
+
+```bash
+src/valkey-cli -p 6380 INFO zookeeperha
+```
+
+Follower 写入：
+
+```bash
+FOLLOWER_PORT=6381   # 以 show_roles.sh 的输出为准
+src/valkey-cli -p "$FOLLOWER_PORT" SET k1 v1
+src/valkey-cli -p "$FOLLOWER_PORT" INCR counter
+src/valkey-cli -p "$FOLLOWER_PORT" DEL k1
+```
+
+Leader 切换：
+
+```bash
+LEADER_PORT=6380     # 以 show_roles.sh 的输出为准
+kill -9 "$(cat .zkha-runtime/pids/node-$LEADER_PORT.pid)"
+scripts/zkha/show_roles.sh
+```
+
+旧 Leader 重启后会创建新的顺序节点；只要不是当前最小序号，它就是 Follower，write gate 不会因历史角色自动打开。
+
+## 配置
+
+默认值和示例位于 `conf/valkey-zk-node{1,2,3}.conf`。核心项如下：
+
+```text
+zk-ha-enabled no
+zk-connect 127.0.0.1:2181
+zk-session-timeout-ms 10000
+zk-election-path /valkey/leader
+zk-node-id node1
+zk-announce-host 127.0.0.1
+zk-announce-port 6380
+zk-forward-writes yes
+zk-forward-reads no
+zk-forward-pool-size 4
+zk-forward-batch-max-requests 64
+zk-forward-batch-max-bytes 262144
+zk-forward-batch-delay-us 200
+zk-forward-request-timeout-ms 3000
+zk-forward-connect-timeout-ms 1000
+zk-forward-reconnect-delay-ms 500
+zk-replication-mode disabled
+```
+
+启用 HA 时 node ID、announce endpoint 和绝对 election path 必须有效。ZooKeeper 暂时不可达不会阻止进程启动，但节点保持 fenced，绝不退化为本地可写。
+
+## 暂不支持或受限的 Follower 命令
+
+Leader 保持原生 Valkey 行为。Follower 明确拒绝依赖连接状态或无法安全复用池连接的类别：
+
+- MULTI/EXEC/DISCARD、WATCH/UNWATCH；
+- EVAL/EVALSHA、FCALL 及只读变体；
+- Pub/Sub、阻塞命令、MONITOR；
+- CLIENT、CONFIG 写操作、CLUSTER、MODULE；
+- REPLICAOF/SLAVEOF、SELECT；
+- 模块自定义命令和非 0 DB 的转发写。
+
+当前 Leader 连接池未实现上游 ACL/TLS 握手，因此带认证或仅 TLS 的部署需要增加独立 forward-auth/TLS 配置后再启用。RESP2 与常规 RESP3 标量、Bulk、数组、Map、Set、Attribute 帧均可解析；RESP3 streamed aggregate/string 被视为无效上游响应并断开连接，避免错配。
+
+## 自动化测试
+
+```bash
+tests/zkha/run_all.sh
+```
+
+本仓库的实际构建与集成测试记录见 [`docs/zkha-test-results.md`](docs/zkha-test-results.md)。
+
+单项脚本覆盖选举、Follower 转发、Pipeline FIFO、Leader 退出、Pending 清理和原生复制协调。真实 Session 过期必须只隔离 Leader 到 ZooKeeper 的链路；脚本要求提供环境相关的隔离/恢复命令，未提供时返回 77（SKIP），不会把删除 znode 冒充 Session 过期：
+
+```bash
+ZKHA_SESSION_EXPIRE_CMD='your isolate command using $ZKHA_LEADER_PID' \
+ZKHA_SESSION_RESTORE_CMD='your restore command using $ZKHA_LEADER_PID' \
+tests/zkha/test_session_expire.sh
+```
+
+## 可观测性
+
+`INFO zookeeperha` 输出角色、两个 generation、write gate、Leader endpoint、连接数、Pending、超时、Leader 变化和复制就绪状态。日志记录连接、选举、角色、fencing、转发连接、Pending 清理、复制角色和 shutdown。
+
+## 停止与清理
+
+```bash
+scripts/zkha/stop_nodes.sh
+scripts/zk/stop_zookeeper.sh
+scripts/zkha/cleanup.sh
+```
+
+`cleanup.sh` 只删除仓库内 `.zkha-runtime` 的数据、日志和 PID 目录；如设置 `ZK_CLI`，还会幂等删除测试 election path。
