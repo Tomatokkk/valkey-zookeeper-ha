@@ -238,11 +238,12 @@ static int dispatchQueuedBatch(int before_sleep) {
 
     size_t requests = 0;
     size_t bytes = 0;
+    size_t max_bytes = (size_t)server.zk_forward_batch_max_bytes;
     while (listLength(forwarder.queue) && requests < (size_t)server.zk_forward_batch_max_requests) {
         listNode *ln = listFirst(forwarder.queue);
         zkhaPendingRequest *request = listNodeValue(ln);
         size_t request_bytes = sdslen(request->request);
-        if (requests && bytes + request_bytes > (size_t)server.zk_forward_batch_max_bytes) break;
+        if (requests && (bytes >= max_bytes || request_bytes > max_bytes - bytes)) break;
 
         listDelNode(forwarder.queue, ln);
         forwarder.queued_requests--;
@@ -428,18 +429,12 @@ int zkhaForwarderHasPending(uint64_t client_id) {
 
 void zkhaForwarderCancelClient(uint64_t client_id) {
     if (!forwarder.initialized) return;
-    listNode *ln = listFirst(forwarder.queue);
-    while (ln) {
-        listNode *next = ln->next;
-        zkhaPendingRequest *request = listNodeValue(ln);
-        if (request->client_id == client_id) {
-            forwarder.queued_bytes -= sdslen(request->request);
-            forwarder.queued_requests--;
-            listDelNode(forwarder.queue, ln);
-            zkhaPendingFree(request);
-            forwarder.pending_count--;
-        }
-        ln = next;
+    listIter queued_iter;
+    listNode *queued_node;
+    listRewind(forwarder.queue, &queued_iter);
+    while ((queued_node = listNext(&queued_iter)) != NULL) {
+        zkhaPendingRequest *request = listNodeValue(queued_node);
+        if (request->client_id == client_id) request->state = ZKHA_PENDING_CANCELLED;
     }
     for (int i = 0; i < forwarder.pool_size; i++) {
         listIter li;
