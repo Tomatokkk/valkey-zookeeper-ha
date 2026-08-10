@@ -31,6 +31,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libzookeeper-mt-dev
+      - name: Restore source script permissions
+        run: chmod +x src/mkreleasehdr.sh
       - name: Build Valkey with ZooKeeper HA
         run: make -j"$(nproc)" BUILD_ZK_HA=yes MALLOC=libc
       - name: Check test scripts
