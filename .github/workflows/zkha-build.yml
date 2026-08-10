@@ -1,0 +1,39 @@
+name: ZooKeeper HA build
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/zkha-build.yml"
+      - "src/**"
+      - "tests/zkha/**"
+      - "scripts/zkha/**"
+      - "conf/valkey-zk-node*.conf"
+  push:
+    branches:
+      - main
+      - "agent/**"
+    paths:
+      - ".github/workflows/zkha-build.yml"
+      - "src/**"
+      - "tests/zkha/**"
+      - "scripts/zkha/**"
+      - "conf/valkey-zk-node*.conf"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libzookeeper-mt-dev
+      - name: Build Valkey with ZooKeeper HA
+        run: make -j"$(nproc)" BUILD_ZK_HA=yes MALLOC=libc
+      - name: Check test scripts
+        run: |
+          bash -n tests/zkha/*.sh scripts/zkha/*.sh
+          python3 -m py_compile tests/zkha/*.py

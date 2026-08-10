@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import socket
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 port = int(sys.argv[1])
-count = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+count = int(sys.argv[2]) if len(sys.argv) > 2 else 250
+clients = int(sys.argv[3]) if len(sys.argv) > 3 else 8
 
 def command(*parts):
     encoded = [str(x).encode() for x in parts]
@@ -28,20 +31,30 @@ def reply(f):
         return ("bulk", data)
     raise RuntimeError("unexpected RESP type %r" % t)
 
-payload = bytearray()
-for i in range(count):
-    payload += command("SET", f"fifo:{i}", i)
-    payload += command("INCR", f"fifo:{i}")
-    payload += command("GET", f"fifo:{i}")
-    payload += command("DEL", f"fifo:{i}")
+barrier = threading.Barrier(clients)
 
-with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
-    s.settimeout(30)
-    s.sendall(payload)
-    f = s.makefile("rb")
+def run_client(client_index):
+    payload = bytearray()
     for i in range(count):
-        expected = [("simple", b"OK"), ("int", i + 1), ("bulk", str(i + 1).encode()), ("int", 1)]
-        actual = [reply(f) for _ in range(4)]
-        if actual != expected:
-            raise SystemExit(f"FIFO mismatch at {i}: {actual!r} != {expected!r}")
-print("PASS")
+        key = f"fifo:{client_index}:{i}"
+        payload += command("SET", key, i)
+        payload += command("INCR", key)
+        payload += command("GET", key)
+        payload += command("DEL", key)
+
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.settimeout(60)
+        barrier.wait(timeout=10)
+        s.sendall(payload)
+        f = s.makefile("rb")
+        for i in range(count):
+            expected = [("simple", b"OK"), ("int", i + 1), ("bulk", str(i + 1).encode()), ("int", 1)]
+            actual = [reply(f) for _ in range(4)]
+            if actual != expected:
+                raise RuntimeError(f"client {client_index} FIFO mismatch at {i}: {actual!r} != {expected!r}")
+
+with ThreadPoolExecutor(max_workers=clients) as executor:
+    futures = [executor.submit(run_client, i) for i in range(clients)]
+    for future in futures:
+        future.result()
+print(f"PASS clients={clients} commands={clients * count * 4}")

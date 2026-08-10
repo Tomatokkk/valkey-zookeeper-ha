@@ -61,6 +61,10 @@ void zkhaCron(void) {
     if (zkha_started) zkhaReplicationCron();
 }
 
+void zkhaBeforeSleep(void) {
+    if (zkha_started) zkhaForwarderBeforeSleep();
+}
+
 void zkhaBeginShutdown(void) {
     if (!zkha_started) return;
     zkhaSetStopping();
@@ -161,6 +165,9 @@ sds zkhaAppendInfo(sds info) {
                         "zk_leader_port:%d\r\n"
                         "zk_forward_connections:%lld\r\n"
                         "zk_forward_pending:%lld\r\n"
+                        "zk_forward_queued:%lld\r\n"
+                        "zk_forward_batch_total:%lld\r\n"
+                        "zk_forward_before_sleep_flush_total:%lld\r\n"
                         "zk_forward_timeout_total:%lld\r\n"
                         "zk_leader_change_total:%lld\r\n"
                         "zk_replication_mode:%s\r\n"
@@ -169,8 +176,9 @@ sds zkhaAppendInfo(sds info) {
                         server.zk_election_path ? server.zk_election_path : "", zkhaElectionNode(),
                         zkhaRoleName(zkhaCurrentRole()), (unsigned long long)zkhaSessionGeneration(),
                         (unsigned long long)zkhaRoleGeneration(), zkhaCanAcceptWrite(), zkhaLeaderNodeId(), host, port,
-                        zkhaForwarderConnectionCount(), zkhaForwarderPendingCount(), zkhaForwarderTimeoutTotal(),
-                        zkhaLeaderChangeTotal(),
+                        zkhaForwarderConnectionCount(), zkhaForwarderPendingCount(), zkhaForwarderQueuedCount(),
+                        zkhaForwarderBatchTotal(), zkhaForwarderBeforeSleepFlushTotal(),
+                        zkhaForwarderTimeoutTotal(), zkhaLeaderChangeTotal(),
                         server.zk_replication_mode == ZKHA_REPLICATION_VALKEY_REPLICA ? "valkey-replica" : "disabled",
                         zkhaReplicationReady());
 }

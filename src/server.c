@@ -1814,6 +1814,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         uint64_t processed = 0;
         processed += processIOThreadsReadDone();
         processed += connTypeProcessPendingData();
+#ifdef BUILD_ZK_HA
+        zkhaBeforeSleep();
+#endif
         if (server.aof_state == AOF_ON || server.aof_state == AOF_WAIT_REWRITE) flushAppendOnlyFile(0);
         processed += handleClientsWithPendingWrites();
         int last_processed = 0;
@@ -1832,6 +1835,12 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Handle pending data(typical TLS). (must be done before flushAppendOnlyFile) */
     connTypeProcessPendingData();
+
+    /* Flush ZooKeeper HA requests which did not fill a complete batch in
+     * this event-loop iteration. */
+#ifdef BUILD_ZK_HA
+    zkhaBeforeSleep();
+#endif
 
     /* If any connection type(typical TLS) still has pending unread data don't sleep at all. */
     int dont_sleep = connTypeHasPendingData();
