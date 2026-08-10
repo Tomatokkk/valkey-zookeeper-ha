@@ -80,11 +80,11 @@ void zkhaClientDisconnected(uint64_t client_id) {
 static int followerStatefulCommand(client *c) {
     const char *name = c->cmd->fullname;
     static const char *unsupported[] = {
-        "multi",       "exec",       "discard",    "watch",      "unwatch",   "eval",
-        "evalsha",     "eval_ro",    "evalsha_ro", "fcall",      "fcall_ro",  "subscribe",
-        "psubscribe",  "ssubscribe", "unsubscribe","punsubscribe","sunsubscribe","monitor",
-        "client",      "config",     "cluster",    "module",     "replicaof", "slaveof",
-        "select",      NULL};
+        "multi", "exec", "discard", "watch", "unwatch", "eval",
+        "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro", "subscribe",
+        "psubscribe", "ssubscribe", "unsubscribe", "punsubscribe", "sunsubscribe", "monitor",
+        "client", "config", "cluster", "module", "replicaof", "slaveof",
+        "select", NULL};
     for (int i = 0; unsupported[i]; i++)
         if (!strcasecmp(name, unsupported[i])) return 1;
     return 0;
