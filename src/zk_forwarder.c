@@ -18,13 +18,13 @@ typedef struct zkhaForwardConn {
     zkhaForwardConnState state;
     mstime_t connect_started;
     mstime_t reconnect_at;
-    mstime_t first_batch_at;
     sds outbuf;
     size_t outpos;
     sds inbuf;
+    list *queue;
+    size_t queued_requests;
+    size_t queued_bytes;
     list *pending;
-    size_t batched_requests;
-    size_t batched_bytes;
 } zkhaForwardConn;
 
 typedef struct zkhaForwarderState {
@@ -35,9 +35,13 @@ typedef struct zkhaForwarderState {
     uint64_t endpoint_generation;
     zkhaForwardConn *pool;
     int pool_size;
+    size_t queued_requests;
+    size_t queued_bytes;
     long long pending_count;
     long long connection_count;
     long long timeout_total;
+    long long batch_total;
+    long long before_sleep_flush_total;
 } zkhaForwarderState;
 
 static zkhaForwarderState forwarder;
@@ -49,6 +53,30 @@ static void replyPendingError(zkhaPendingRequest *request, const char *error) {
     if (request->state == ZKHA_PENDING_CANCELLED) return;
     client *c = lookupClientByID(request->client_id);
     if (c) addReplyError(c, error);
+}
+
+static void clearQueued(zkhaForwardConn *fc, const char *error, int timeout) {
+    unsigned long cleared = 0;
+    while (listLength(fc->queue)) {
+        listNode *ln = listFirst(fc->queue);
+        zkhaPendingRequest *request = listNodeValue(ln);
+        replyPendingError(request, error);
+        size_t request_bytes = sdslen(request->request);
+        fc->queued_bytes -= request_bytes;
+        fc->queued_requests--;
+        forwarder.queued_bytes -= request_bytes;
+        forwarder.queued_requests--;
+        listDelNode(fc->queue, ln);
+        zkhaPendingFree(request);
+        forwarder.pending_count--;
+        cleared++;
+    }
+    if (timeout && cleared) forwarder.timeout_total += cleared;
+    if (cleared) {
+        serverLog(LL_NOTICE,
+                  "ZooKeeperHA queued cleanup: node_id=%s role=%s connection=%d count=%lu reason=%s",
+                  server.zk_node_id, zkhaRoleName(zkhaCurrentRole()), fc->index, cleared, error);
+    }
 }
 
 static void clearPending(zkhaForwardConn *fc, const char *error, int timeout) {
@@ -63,9 +91,6 @@ static void clearPending(zkhaForwardConn *fc, const char *error, int timeout) {
         cleared++;
     }
     if (timeout && cleared) forwarder.timeout_total += cleared;
-    fc->batched_requests = 0;
-    fc->batched_bytes = 0;
-    fc->first_batch_at = 0;
     sdsclear(fc->outbuf);
     fc->outpos = 0;
     sdsclear(fc->inbuf);
@@ -133,15 +158,12 @@ static void markBatchedSent(zkhaForwardConn *fc) {
             request->sent_at = now;
         }
     }
-    fc->batched_requests = 0;
-    fc->batched_bytes = 0;
-    fc->first_batch_at = 0;
 }
 
 static void zkhaForwardWriteHandler(connection *conn) {
     zkhaForwardConn *fc = connGetPrivateData(conn);
     if (!fc || fc->conn != conn) return;
-    if (fc->outpos == 0) markBatchedSent(fc);
+    markBatchedSent(fc);
     while (fc->outpos < sdslen(fc->outbuf)) {
         int nwritten = connWrite(conn, fc->outbuf + fc->outpos, sdslen(fc->outbuf) - fc->outpos);
         if (nwritten <= 0) {
@@ -188,6 +210,51 @@ static void consumeReplies(zkhaForwardConn *fc) {
     }
 }
 
+static void dispatchQueuedBatch(zkhaForwardConn *fc, int before_sleep) {
+    if (!listLength(fc->queue)) return;
+
+    size_t requests = 0;
+    size_t bytes = 0;
+    size_t max_bytes = (size_t)server.zk_forward_batch_max_bytes;
+    while (listLength(fc->queue) && requests < (size_t)server.zk_forward_batch_max_requests) {
+        listNode *ln = listFirst(fc->queue);
+        zkhaPendingRequest *request = listNodeValue(ln);
+        size_t request_bytes = sdslen(request->request);
+        if (requests && (bytes >= max_bytes || request_bytes > max_bytes - bytes)) break;
+
+        listDelNode(fc->queue, ln);
+        fc->queued_requests--;
+        fc->queued_bytes -= request_bytes;
+        forwarder.queued_requests--;
+        forwarder.queued_bytes -= request_bytes;
+        request->connection_index = fc->index;
+        listAddNodeTail(fc->pending, request);
+        fc->outbuf = sdscatlen(fc->outbuf, request->request, request_bytes);
+        requests++;
+        bytes += request_bytes;
+    }
+
+    forwarder.batch_total++;
+    if (before_sleep) forwarder.before_sleep_flush_total++;
+    if (fc->state == ZKHA_FCONN_DISCONNECTED) startForwardConnection(fc);
+    if (fc->state == ZKHA_FCONN_CONNECTED) connSetWriteHandler(fc->conn, zkhaForwardWriteHandler);
+}
+
+static void dispatchReadyBatchesForConnection(zkhaForwardConn *fc, int before_sleep) {
+    while (listLength(fc->queue)) {
+        if (!before_sleep &&
+            fc->queued_requests < (size_t)server.zk_forward_batch_max_requests &&
+            fc->queued_bytes < (size_t)server.zk_forward_batch_max_bytes)
+            break;
+        dispatchQueuedBatch(fc, before_sleep);
+    }
+}
+
+static void dispatchReadyBatches(int before_sleep) {
+    for (int i = 0; i < forwarder.pool_size; i++)
+        dispatchReadyBatchesForConnection(&forwarder.pool[i], before_sleep);
+}
+
 static void zkhaForwardReadHandler(connection *conn) {
     zkhaForwardConn *fc = connGetPrivateData(conn);
     if (!fc || fc->conn != conn) return;
@@ -222,10 +289,6 @@ static long long forwarderTimeProc(struct aeEventLoop *eventLoop, long long id, 
             continue;
         }
         if (fc->state == ZKHA_FCONN_DISCONNECTED && now >= fc->reconnect_at) startForwardConnection(fc);
-        if (fc->state == ZKHA_FCONN_CONNECTED && fc->batched_requests &&
-            (now - fc->first_batch_at) * 1000 >= server.zk_forward_batch_delay_us) {
-            connSetWriteHandler(fc->conn, zkhaForwardWriteHandler);
-        }
         if (listLength(fc->pending)) {
             zkhaPendingRequest *first = listNodeValue(listFirst(fc->pending));
             if (now >= first->deadline) {
@@ -233,6 +296,26 @@ static long long forwarderTimeProc(struct aeEventLoop *eventLoop, long long id, 
                           server.zk_node_id, fc->index, (unsigned long long)first->client_id);
                 closeForwardConnection(fc, "-NOT_LEADER request timeout", 1);
             }
+        }
+    }
+    for (int i = 0; i < forwarder.pool_size; i++) {
+        zkhaForwardConn *fc = &forwarder.pool[i];
+        while (listLength(fc->queue)) {
+            listNode *ln = listFirst(fc->queue);
+            zkhaPendingRequest *request = listNodeValue(ln);
+            if (now < request->deadline) break;
+            serverLog(LL_WARNING, "ZooKeeperHA queued timeout: node_id=%s connection=%d client_id=%llu",
+                      server.zk_node_id, fc->index, (unsigned long long)request->client_id);
+            replyPendingError(request, "-NOT_LEADER request timeout");
+            size_t request_bytes = sdslen(request->request);
+            fc->queued_bytes -= request_bytes;
+            fc->queued_requests--;
+            forwarder.queued_bytes -= request_bytes;
+            forwarder.queued_requests--;
+            listDelNode(fc->queue, ln);
+            zkhaPendingFree(request);
+            forwarder.pending_count--;
+            forwarder.timeout_total++;
         }
     }
     return 1;
@@ -248,6 +331,7 @@ void zkhaForwarderInit(void) {
         fc->index = i;
         fc->outbuf = sdsempty();
         fc->inbuf = sdsempty();
+        fc->queue = listCreate();
         fc->pending = listCreate();
     }
     forwarder.initialized = 1;
@@ -264,8 +348,10 @@ void zkhaForwarderOnLeaderChange(void) {
     int changed = !have_endpoint || strcmp(host, forwarder.host) || port != forwarder.port ||
                   generation != forwarder.endpoint_generation || zkhaCurrentRole() != ZK_ROLE_FOLLOWER;
     if (!changed) return;
-    for (int i = 0; i < forwarder.pool_size; i++)
+    for (int i = 0; i < forwarder.pool_size; i++) {
+        clearQueued(&forwarder.pool[i], "-NOT_LEADER leader changed", 0);
         closeForwardConnection(&forwarder.pool[i], "-NOT_LEADER leader changed", 0);
+    }
     snprintf(forwarder.host, sizeof(forwarder.host), "%s", have_endpoint ? host : "");
     forwarder.port = have_endpoint ? port : 0;
     forwarder.endpoint_generation = generation;
@@ -292,31 +378,42 @@ int zkhaForwarderEnqueue(client *c) {
         addReplyError(c, "-NOT_LEADER command is stateful or unsupported on follower");
         return C_ERR;
     }
-    int index = (int)(c->id % (uint64_t)forwarder.pool_size);
-    zkhaForwardConn *fc = &forwarder.pool[index];
-    zkhaPendingRequest *request = zkhaPendingCreate(c, zkhaRoleGeneration(), zkhaEndpointGeneration(), index,
+    int connection_index = (int)(c->id % (uint64_t)forwarder.pool_size);
+    zkhaForwardConn *fc = &forwarder.pool[connection_index];
+    zkhaPendingRequest *request = zkhaPendingCreate(c, zkhaRoleGeneration(), zkhaEndpointGeneration(), connection_index,
                                                     server.zk_forward_request_timeout_ms);
-    listAddNodeTail(fc->pending, request);
-    fc->outbuf = sdscatlen(fc->outbuf, request->request, sdslen(request->request));
-    if (!fc->batched_requests) fc->first_batch_at = mstime();
-    fc->batched_requests++;
-    fc->batched_bytes += sdslen(request->request);
+    listAddNodeTail(fc->queue, request);
+    fc->queued_requests++;
+    fc->queued_bytes += sdslen(request->request);
+    forwarder.queued_requests++;
+    forwarder.queued_bytes += sdslen(request->request);
     forwarder.pending_count++;
-
-    if (fc->state == ZKHA_FCONN_DISCONNECTED) startForwardConnection(fc);
-    if (fc->state == ZKHA_FCONN_CONNECTED &&
-        (fc->batched_requests >= (size_t)server.zk_forward_batch_max_requests ||
-         fc->batched_bytes >= (size_t)server.zk_forward_batch_max_bytes))
-        connSetWriteHandler(fc->conn, zkhaForwardWriteHandler);
+    dispatchReadyBatchesForConnection(fc, 0);
     return C_OK;
+}
+
+void zkhaForwarderBeforeSleep(void) {
+    if (!forwarder.initialized || forwarder.stopping || zkhaCurrentRole() != ZK_ROLE_FOLLOWER ||
+        !forwarder.host[0])
+        return;
+    dispatchReadyBatches(1);
 }
 
 int zkhaForwarderHasPending(uint64_t client_id) {
     if (!forwarder.initialized) return 0;
-    for (int i = 0; i < forwarder.pool_size; i++) {
+    int connection_index = (int)(client_id % (uint64_t)forwarder.pool_size);
+    zkhaForwardConn *fc = &forwarder.pool[connection_index];
+    listIter queued_iter;
+    listNode *queued_node;
+    listRewind(fc->queue, &queued_iter);
+    while ((queued_node = listNext(&queued_iter)) != NULL) {
+        zkhaPendingRequest *request = listNodeValue(queued_node);
+        if (request->client_id == client_id && request->state != ZKHA_PENDING_CANCELLED) return 1;
+    }
+    {
         listIter li;
         listNode *ln;
-        listRewind(forwarder.pool[i].pending, &li);
+        listRewind(fc->pending, &li);
         while ((ln = listNext(&li)) != NULL) {
             zkhaPendingRequest *request = listNodeValue(ln);
             if (request->client_id == client_id && request->state != ZKHA_PENDING_CANCELLED) return 1;
@@ -327,10 +424,19 @@ int zkhaForwarderHasPending(uint64_t client_id) {
 
 void zkhaForwarderCancelClient(uint64_t client_id) {
     if (!forwarder.initialized) return;
-    for (int i = 0; i < forwarder.pool_size; i++) {
+    int connection_index = (int)(client_id % (uint64_t)forwarder.pool_size);
+    zkhaForwardConn *fc = &forwarder.pool[connection_index];
+    listIter queued_iter;
+    listNode *queued_node;
+    listRewind(fc->queue, &queued_iter);
+    while ((queued_node = listNext(&queued_iter)) != NULL) {
+        zkhaPendingRequest *request = listNodeValue(queued_node);
+        if (request->client_id == client_id) request->state = ZKHA_PENDING_CANCELLED;
+    }
+    {
         listIter li;
         listNode *ln;
-        listRewind(forwarder.pool[i].pending, &li);
+        listRewind(fc->pending, &li);
         while ((ln = listNext(&li)) != NULL) {
             zkhaPendingRequest *request = listNodeValue(ln);
             if (request->client_id == client_id) request->state = ZKHA_PENDING_CANCELLED;
@@ -342,7 +448,9 @@ void zkhaForwarderShutdown(void) {
     if (!forwarder.initialized || forwarder.stopping) return;
     forwarder.stopping = 1;
     for (int i = 0; i < forwarder.pool_size; i++) {
+        clearQueued(&forwarder.pool[i], "-NOT_LEADER server stopping", 0);
         closeForwardConnection(&forwarder.pool[i], "-NOT_LEADER server stopping", 0);
+        listRelease(forwarder.pool[i].queue);
         listRelease(forwarder.pool[i].pending);
         sdsfree(forwarder.pool[i].outbuf);
         sdsfree(forwarder.pool[i].inbuf);
@@ -362,4 +470,16 @@ long long zkhaForwarderConnectionCount(void) {
 
 long long zkhaForwarderTimeoutTotal(void) {
     return forwarder.timeout_total;
+}
+
+long long zkhaForwarderQueuedCount(void) {
+    return (long long)forwarder.queued_requests;
+}
+
+long long zkhaForwarderBatchTotal(void) {
+    return forwarder.batch_total;
+}
+
+long long zkhaForwarderBeforeSleepFlushTotal(void) {
+    return forwarder.before_sleep_flush_total;
 }

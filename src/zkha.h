@@ -6,6 +6,7 @@
 int zkhaValidateConfig(void);
 int zkhaInit(void);
 void zkhaCron(void);
+void zkhaBeforeSleep(void);
 void zkhaBeginShutdown(void);
 void zkhaClientDisconnected(uint64_t client_id);
 int zkhaHandleCommand(client *c, int is_write_command, int is_read_command);

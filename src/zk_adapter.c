@@ -319,7 +319,8 @@ static void adapterPipeReadable(struct aeEventLoop *eventLoop, int fd, void *cli
     UNUSED(clientData);
     UNUSED(mask);
     char buf[256];
-    while (read(fd, buf, sizeof(buf)) > 0) {}
+    while (read(fd, buf, sizeof(buf)) > 0) {
+    }
 
     while (1) {
         pthread_mutex_lock(&adapter.event_mutex);

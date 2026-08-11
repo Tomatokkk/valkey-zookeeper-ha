@@ -25,7 +25,7 @@
 - 写权限判断：命令已解析、存在性/参数/ACL/Cluster 检查完成后，原生 OOM、磁盘错误、只读 replica 检查和 `call()` 之前。这样 Follower 写请求不会进入本地执行路径；Leader 在紧邻 `call()` 前再次检查原子 write gate。
 - 事件循环：ZooKeeper 线程只修改原子 write gate 并把事件写入 pipe；pipe 的 readable handler 在 Valkey 主线程应用角色、endpoint 和复制状态。Follower 用 `zoo_wget()` 只监听直接前驱，节点重新计算角色后更新自身临时节点版本，使 endpoint 沿候选链传播。Forwarder 使用 `connection` 的异步 connect/read/write handler 和 1ms time event。
 - 客户端生命周期：Pending 只保存 `client_id`，响应时用 `lookupClientByID()` 回查；`freeClient()` 通知 Forwarder 把相关 Pending 标记为取消，不长期持有裸 `client *`。
-- RESP 转发：使用解析后的 `argc/argv` 重建规范的完整 RESP 数组；每个客户端固定映射到同一 Leader 连接，连接内 Pending FIFO 与响应帧一一对应。
+- RESP 转发：使用解析后的 `argc/argv` 重建规范的完整 RESP 数组；所有客户端请求先进入全局 FIFO，达到请求数/字节阈值时立即成批，不足阈值的余量在 `beforeSleep` 冲刷。存在未完成批次时固定使用同一 Leader 连接，待连接清空后再轮换连接池，从而保持跨客户端顺序；连接内 Pending FIFO 与响应帧一一对应。
 - 复制协调：只调用 Valkey 8.1.9 既有 `replicationSetPrimary()`/`replicationUnsetPrimary()`，不重写复制协议。
 
 ## 低侵入边界

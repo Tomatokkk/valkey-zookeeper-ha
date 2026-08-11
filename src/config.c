@@ -3171,7 +3171,7 @@ static int applyClientMaxMemoryUsage(const char **err) {
 }
 
 standardConfig static_configs[] = {
-    /* Bool configs */
+/* Bool configs */
 #ifdef BUILD_ZK_HA
     createBoolConfig("zk-ha-enabled", NULL, IMMUTABLE_CONFIG, server.zk_ha_enabled, 0, NULL, NULL),
     createBoolConfig("zk-forward-writes", NULL, IMMUTABLE_CONFIG, server.zk_forward_writes, 1, NULL, NULL),
@@ -3229,7 +3229,7 @@ standardConfig static_configs[] = {
     createBoolConfig("lua-enable-insecure-api", "lua-enable-deprecated-api", MODIFIABLE_CONFIG | HIDDEN_CONFIG | PROTECTED_CONFIG, server.lua_enable_insecure_api, 0, NULL, updateLuaEnableInsecureApi),
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
 
-    /* String Configs */
+/* String Configs */
 #ifdef BUILD_ZK_HA
     createStringConfig("zk-connect", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_connect, "127.0.0.1:2181", NULL, NULL),
     createStringConfig("zk-election-path", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_election_path, "/valkey/leader", NULL, NULL),
@@ -3271,7 +3271,7 @@ standardConfig static_configs[] = {
     createSDSConfig("requirepass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.requirepass, NULL, NULL, updateRequirePass),
     createSDSConfig("availability-zone", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.availability_zone, "", NULL, NULL),
 
-    /* Enum Configs */
+/* Enum Configs */
 #ifdef BUILD_ZK_HA
     createEnumConfig("zk-replication-mode", NULL, IMMUTABLE_CONFIG, zkha_replication_mode_enum, server.zk_replication_mode, ZKHA_REPLICATION_DISABLED, NULL, NULL),
 #endif
@@ -3295,7 +3295,7 @@ standardConfig static_configs[] = {
     createEnumConfig("log-timestamp-format", NULL, MODIFIABLE_CONFIG, log_timestamp_format_enum, server.log_timestamp_format, LOG_TIMESTAMP_LEGACY, NULL, NULL),
     createEnumConfig("rdb-version-check", NULL, MODIFIABLE_CONFIG, rdb_version_check_enum, server.rdb_version_check, RDB_VERSION_CHECK_STRICT, NULL, NULL),
 
-    /* Integer configs */
+/* Integer configs */
 #ifdef BUILD_ZK_HA
     createIntConfig("zk-session-timeout-ms", NULL, IMMUTABLE_CONFIG, 2000, 120000, server.zk_session_timeout_ms, 10000, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("zk-announce-port", NULL, IMMUTABLE_CONFIG, 0, 65535, server.zk_announce_port, 0, INTEGER_CONFIG, NULL, NULL),
