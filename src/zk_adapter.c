@@ -21,6 +21,7 @@ typedef enum zkhaAdapterEventType {
 typedef struct zkhaAdapterEvent {
     zkhaAdapterEventType type;
     uint64_t session_generation;
+    uint64_t connection_generation;
     uint64_t registration_generation;
     unsigned long long session_id;
     zkhaRole role;
@@ -49,6 +50,7 @@ typedef struct zkhaAdapterState {
     uint64_t registration_reset_completed;
     zhandle_t *zh;
     uint64_t session_generation;
+    uint64_t connection_generation;
     char self_path[512];
     zkhaAdapterEvent *event_head;
     zkhaAdapterEvent *event_tail;
@@ -69,10 +71,11 @@ static void postEvent(zkhaAdapterEvent *event) {
     UNUSED(ignored);
 }
 
-static void postConnecting(uint64_t generation, unsigned long long session_id) {
+static void postConnecting(uint64_t generation, uint64_t connection_generation, unsigned long long session_id) {
     zkhaAdapterEvent *event = zcalloc(sizeof(*event));
     event->type = ZKHA_EVENT_CONNECTING;
     event->session_generation = generation;
+    event->connection_generation = connection_generation;
     event->session_id = session_id;
     postEvent(event);
 }
@@ -86,10 +89,14 @@ static void postError(uint64_t generation, int rc, const char *message) {
     postEvent(event);
 }
 
-static void postRole(uint64_t generation, uint64_t registration_generation, const zkhaElectionResult *result) {
+static void postRole(uint64_t generation,
+                     uint64_t connection_generation,
+                     uint64_t registration_generation,
+                     const zkhaElectionResult *result) {
     zkhaAdapterEvent *event = zcalloc(sizeof(*event));
     event->type = ZKHA_EVENT_ROLE;
     event->session_generation = generation;
+    event->connection_generation = connection_generation;
     event->registration_generation = registration_generation;
     event->role = result->is_leader ? ZK_ROLE_LEADER : ZK_ROLE_FOLLOWER;
     snprintf(event->election_node, sizeof(event->election_node), "%s", result->election_node);
@@ -110,11 +117,21 @@ static void wakeWorker(int invalid) {
 static int invalidateWorkerSession(void) {
     pthread_mutex_lock(&adapter.mutex);
     int first = !adapter.session_invalid;
+    adapter.connection_generation++;
     adapter.recheck = 1;
     adapter.session_invalid = 1;
     pthread_cond_signal(&adapter.cond);
     pthread_mutex_unlock(&adapter.mutex);
     return first;
+}
+
+static uint64_t suspendWorkerConnection(void) {
+    pthread_mutex_lock(&adapter.mutex);
+    uint64_t generation = ++adapter.connection_generation;
+    adapter.recheck = 1;
+    pthread_cond_signal(&adapter.cond);
+    pthread_mutex_unlock(&adapter.mutex);
+    return generation;
 }
 
 static int isCurrentHandle(zhandle_t *zh) {
@@ -131,10 +148,23 @@ static void sessionWatcher(zhandle_t *zh, int type, int state, const char *path,
     if (type != ZOO_SESSION_EVENT || !isCurrentHandle(zh)) return;
     if (state == ZOO_CONNECTED_STATE) {
         wakeWorker(0);
-    } else {
-        /* Fail closed from the ZooKeeper callback thread. No Valkey main-thread
-         * object is touched here; the gate is atomic. */
+    } else if (state == ZOO_EXPIRED_SESSION_STATE || state == ZOO_AUTH_FAILED_STATE) {
+        /* Only terminal states destroy the zhandle and create a new Session.
+         * This guarantees that a genuinely expired owner can never reuse its
+         * ephemeral sequential candidate. */
         if (invalidateWorkerSession()) zkhaInvalidateSessionFromAnyThread();
+    } else {
+        /* CONNECTING/ASSOCIATING/READONLY are recoverable. Fail closed at
+         * once, but keep the zhandle alive so libzookeeper can move the same
+         * Session to another server in the ensemble. */
+        zkhaSuspendAuthorityFromAnyThread();
+        pthread_mutex_lock(&adapter.mutex);
+        uint64_t generation = adapter.session_generation;
+        pthread_mutex_unlock(&adapter.mutex);
+        uint64_t connection_generation = suspendWorkerConnection();
+        const clientid_t *client_id = zoo_client_id(zh);
+        postConnecting(generation, connection_generation,
+                       client_id ? (unsigned long long)client_id->client_id : 0);
     }
 }
 
@@ -221,6 +251,14 @@ static uint64_t registrationGeneration(void) {
     return generation;
 }
 
+static uint64_t connectionGeneration(void) {
+    uint64_t generation;
+    pthread_mutex_lock(&adapter.mutex);
+    generation = adapter.connection_generation;
+    pthread_mutex_unlock(&adapter.mutex);
+    return generation;
+}
+
 static uint64_t registrationResetPending(void) {
     uint64_t pending;
     pthread_mutex_lock(&adapter.mutex);
@@ -250,7 +288,7 @@ static void *adapterWorker(void *unused) {
         uint64_t generation = ++adapter.session_generation;
         pthread_mutex_unlock(&adapter.mutex);
 
-        postConnecting(generation, 0);
+        postConnecting(generation, connectionGeneration(), 0);
         zhandle_t *zh = zookeeper_init(server.zk_connect, sessionWatcher, server.zk_session_timeout_ms, NULL, NULL, 0);
         if (!zh) {
             postError(generation, ZSYSTEMERROR, "zookeeper_init failed");
@@ -267,7 +305,8 @@ static void *adapterWorker(void *unused) {
         if (sessionInvalid()) goto next_session;
 
         const clientid_t *client_id = zoo_client_id(zh);
-        postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
+        postConnecting(generation, connectionGeneration(),
+                       client_id ? (unsigned long long)client_id->client_id : 0);
         int rc = zkhaEnsureElectionPath(zh, server.zk_election_path);
         if (rc != ZOK) {
             postError(generation, rc, "unable to create election path");
@@ -278,7 +317,6 @@ static void *adapterWorker(void *unused) {
 
         while (!sessionInvalid()) {
             if (zoo_state(zh) != ZOO_CONNECTED_STATE) {
-                postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
                 if (waitWorker(250)) goto stop;
                 continue;
             }
@@ -296,6 +334,7 @@ static void *adapterWorker(void *unused) {
                 registrationResetComplete(reset_generation);
             }
             uint64_t registration_generation = registrationGeneration();
+            uint64_t connection_generation = connectionGeneration();
             if (!electionEligible()) {
                 if (adapter.self_path[0]) {
                     rc = zoo_delete(zh, adapter.self_path, -1);
@@ -315,9 +354,10 @@ static void *adapterWorker(void *unused) {
                     continue;
                 }
                 if (observed.has_leader)
-                    postRole(generation, registration_generation, &observed);
+                    postRole(generation, connection_generation, registration_generation, &observed);
                 else
-                    postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
+                    postConnecting(generation, connection_generation,
+                                   client_id ? (unsigned long long)client_id->client_id : 0);
 
                 while (!sessionInvalid() && !electionEligible()) {
                     int triggered = 0;
@@ -369,7 +409,7 @@ static void *adapterWorker(void *unused) {
                 if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
                 continue;
             }
-            postRole(generation, registration_generation, &result);
+            postRole(generation, connection_generation, registration_generation, &result);
 
             /* Do not re-register the one-shot predecessor watch in a polling
              * loop. Periodically verify only our own ephemeral node and stay
@@ -424,13 +464,18 @@ static void adapterPipeReadable(struct aeEventLoop *eventLoop, int fd, void *cli
         if (!event) break;
 
         if (event->type == ZKHA_EVENT_CONNECTING) {
+            if (event->connection_generation != connectionGeneration()) {
+                zfree(event);
+                continue;
+            }
             zkhaSetConnecting(event->session_generation, event->session_id);
             serverLog(LL_NOTICE,
                       "ZooKeeperHA connecting: node_id=%s session_generation=%llu session_id=%llu connect=%s",
                       server.zk_node_id, (unsigned long long)event->session_generation, event->session_id,
                       server.zk_connect);
         } else if (event->type == ZKHA_EVENT_ROLE) {
-            if (event->registration_generation == registrationGeneration())
+            if (event->connection_generation == connectionGeneration() &&
+                event->registration_generation == registrationGeneration())
                 zkhaSetRole(event->role, event->session_generation, event->election_node, event->leader_node_id,
                             event->leader_host, event->leader_port);
         } else {

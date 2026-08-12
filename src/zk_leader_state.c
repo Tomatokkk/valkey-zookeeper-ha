@@ -9,6 +9,7 @@
 typedef struct zkhaLeaderState {
     _Atomic int role;
     _Atomic int write_gate;
+    _Atomic int authority_valid;
     _Atomic uint64_t session_generation;
     _Atomic uint64_t role_generation;
     _Atomic uint64_t endpoint_generation;
@@ -60,13 +61,18 @@ void zkhaFenceWritesFromAnyThread(void) {
     atomic_store_explicit(&state.write_gate, 0, memory_order_release);
 }
 
-void zkhaInvalidateSessionFromAnyThread(void) {
+void zkhaSuspendAuthorityFromAnyThread(void) {
+    atomic_store_explicit(&state.authority_valid, 0, memory_order_release);
     atomic_store_explicit(&state.write_gate, 0, memory_order_release);
+}
+
+void zkhaInvalidateSessionFromAnyThread(void) {
+    zkhaSuspendAuthorityFromAnyThread();
     atomic_fetch_add_explicit(&state.session_generation, 1, memory_order_acq_rel);
 }
 
 void zkhaOpenWriteGate(const char *reason) {
-    if (zkhaCurrentRole() != ZK_ROLE_LEADER) return;
+    if (zkhaCurrentRole() != ZK_ROLE_LEADER || !zkhaAuthorityValid()) return;
     int old = atomic_exchange_explicit(&state.write_gate, 1, memory_order_acq_rel);
     if (!old) {
         serverLog(LL_NOTICE,
@@ -77,6 +83,8 @@ void zkhaOpenWriteGate(const char *reason) {
 }
 
 void zkhaSetConnecting(uint64_t session_generation, unsigned long long session_id) {
+    if (session_generation < zkhaSessionGeneration()) return;
+    atomic_store_explicit(&state.authority_valid, 0, memory_order_release);
     zkhaCloseWriteGate("ZooKeeper connection not authoritative");
     zkhaRole oldrole = zkhaCurrentRole();
     atomic_store_explicit(&state.session_generation, session_generation, memory_order_release);
@@ -123,8 +131,9 @@ void zkhaSetRole(zkhaRole role,
     }
 
     zkhaRole oldrole = zkhaCurrentRole();
+    int authority_changed = !zkhaAuthorityValid();
     int endpoint_changed = endpointChanged(leader_host, leader_port);
-    if (oldrole != role || endpoint_changed) {
+    if (oldrole != role || endpoint_changed || authority_changed) {
         zkhaCloseWriteGate("role or leader endpoint changed");
         atomic_fetch_add_explicit(&state.role_generation, 1, memory_order_acq_rel);
         if (endpoint_changed) {
@@ -138,8 +147,9 @@ void zkhaSetRole(zkhaRole role,
     snprintf(state.leader_host, sizeof(state.leader_host), "%s", leader_host ? leader_host : "");
     state.leader_port = leader_port;
     atomic_store_explicit(&state.role, role, memory_order_release);
+    atomic_store_explicit(&state.authority_valid, 1, memory_order_release);
 
-    if (oldrole != role || endpoint_changed) {
+    if (oldrole != role || endpoint_changed || authority_changed) {
         serverLog(LL_NOTICE,
                   "ZooKeeperHA role update: node_id=%s role=%s session_generation=%llu role_generation=%llu election_node=%s leader=%s:%d",
                   server.zk_node_id, zkhaRoleName(role), (unsigned long long)session_generation,
@@ -156,7 +166,11 @@ void zkhaSetStopping(void) {
 }
 
 int zkhaCanAcceptWrite(void) {
-    return atomic_load_explicit(&state.write_gate, memory_order_acquire) && zkhaIsLeader();
+    return zkhaAuthorityValid() && atomic_load_explicit(&state.write_gate, memory_order_acquire) && zkhaIsLeader();
+}
+
+int zkhaAuthorityValid(void) {
+    return atomic_load_explicit(&state.authority_valid, memory_order_acquire);
 }
 
 int zkhaIsLeader(void) {

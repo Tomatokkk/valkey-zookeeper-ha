@@ -49,7 +49,9 @@ def run_client(client_index):
         s.sendall(payload)
         f = s.makefile("rb")
         for i in range(count):
-            expected = [("simple", b"OK"), ("int", i + 1), ("bulk", str(i + 1).encode()), ("int", 1)]
+            # SET/INCR are forwarded. GET/DEL wait for the forwarded replies,
+            # then execute locally through the original dual-active path.
+            expected = [("simple", b"OK"), ("int", i + 1), ("bulk", None), ("int", 0)]
             actual = [reply(f) for _ in range(4)]
             if actual != expected:
                 raise RuntimeError(f"client {client_index} FIFO mismatch at {i}: {actual!r} != {expected!r}")

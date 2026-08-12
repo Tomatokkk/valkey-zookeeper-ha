@@ -49,6 +49,13 @@ static zkhaForwarderState forwarder;
 static void zkhaForwardWriteHandler(connection *conn);
 static void zkhaForwardReadHandler(connection *conn);
 
+static void resumeClientIfForwardingDrained(uint64_t client_id) {
+    client *c = lookupClientByID(client_id);
+    if (!c || !c->zkha_waiting_forward || zkhaForwarderHasPending(client_id)) return;
+    c->zkha_waiting_forward = 0;
+    if (c->flag.blocked && c->bstate->btype == BLOCKED_POSTPONE) unblockClient(c, 1);
+}
+
 static void replyPendingError(zkhaPendingRequest *request, const char *error) {
     if (request->state == ZKHA_PENDING_CANCELLED) return;
     client *c = lookupClientByID(request->client_id);
@@ -67,8 +74,10 @@ static void clearQueued(zkhaForwardConn *fc, const char *error, int timeout) {
         forwarder.queued_bytes -= request_bytes;
         forwarder.queued_requests--;
         listDelNode(fc->queue, ln);
+        uint64_t client_id = request->client_id;
         zkhaPendingFree(request);
         forwarder.pending_count--;
+        resumeClientIfForwardingDrained(client_id);
         cleared++;
     }
     if (timeout && cleared) forwarder.timeout_total += cleared;
@@ -86,8 +95,10 @@ static void clearPending(zkhaForwardConn *fc, const char *error, int timeout) {
         zkhaPendingRequest *request = listNodeValue(ln);
         replyPendingError(request, error);
         listDelNode(fc->pending, ln);
+        uint64_t client_id = request->client_id;
         zkhaPendingFree(request);
         forwarder.pending_count--;
+        resumeClientIfForwardingDrained(client_id);
         cleared++;
     }
     if (timeout && cleared) forwarder.timeout_total += cleared;
@@ -163,6 +174,10 @@ static void markBatchedSent(zkhaForwardConn *fc) {
 static void zkhaForwardWriteHandler(connection *conn) {
     zkhaForwardConn *fc = connGetPrivateData(conn);
     if (!fc || fc->conn != conn) return;
+    if (!zkhaAuthorityValid() || zkhaCurrentRole() != ZK_ROLE_FOLLOWER) {
+        closeForwardConnection(fc, "-NOT_LEADER ZooKeeper authority unavailable", 0);
+        return;
+    }
     markBatchedSent(fc);
     while (fc->outpos < sdslen(fc->outbuf)) {
         int nwritten = connWrite(conn, fc->outbuf + fc->outpos, sdslen(fc->outbuf) - fc->outpos);
@@ -196,7 +211,7 @@ static void consumeReplies(zkhaForwardConn *fc) {
             if (c) {
                 if (request->role_generation != zkhaRoleGeneration() ||
                     request->endpoint_generation != zkhaEndpointGeneration() ||
-                    zkhaCurrentRole() != ZK_ROLE_FOLLOWER) {
+                    zkhaCurrentRole() != ZK_ROLE_FOLLOWER || !zkhaAuthorityValid()) {
                     addReplyError(c, "-NOT_LEADER leader changed");
                 } else {
                     addReplyProto(c, fc->inbuf, (size_t)frame_len);
@@ -204,14 +219,16 @@ static void consumeReplies(zkhaForwardConn *fc) {
             }
         }
         listDelNode(fc->pending, ln);
+        uint64_t client_id = request->client_id;
         zkhaPendingFree(request);
         forwarder.pending_count--;
         sdsrange(fc->inbuf, frame_len, -1);
+        resumeClientIfForwardingDrained(client_id);
     }
 }
 
 static void dispatchQueuedBatch(zkhaForwardConn *fc, int before_sleep) {
-    if (!listLength(fc->queue)) return;
+    if (!listLength(fc->queue) || !zkhaAuthorityValid() || zkhaCurrentRole() != ZK_ROLE_FOLLOWER) return;
 
     size_t requests = 0;
     size_t bytes = 0;
@@ -313,9 +330,11 @@ static long long forwarderTimeProc(struct aeEventLoop *eventLoop, long long id, 
             forwarder.queued_bytes -= request_bytes;
             forwarder.queued_requests--;
             listDelNode(fc->queue, ln);
+            uint64_t client_id = request->client_id;
             zkhaPendingFree(request);
             forwarder.pending_count--;
             forwarder.timeout_total++;
+            resumeClientIfForwardingDrained(client_id);
         }
     }
     return 1;
@@ -349,8 +368,8 @@ void zkhaForwarderOnLeaderChange(void) {
                   generation != forwarder.endpoint_generation || zkhaCurrentRole() != ZK_ROLE_FOLLOWER;
     if (!changed) return;
     for (int i = 0; i < forwarder.pool_size; i++) {
-        clearQueued(&forwarder.pool[i], "-NOT_LEADER leader changed", 0);
         closeForwardConnection(&forwarder.pool[i], "-NOT_LEADER leader changed", 0);
+        clearQueued(&forwarder.pool[i], "-NOT_LEADER leader changed", 0);
     }
     snprintf(forwarder.host, sizeof(forwarder.host), "%s", have_endpoint ? host : "");
     forwarder.port = have_endpoint ? port : 0;
@@ -361,16 +380,15 @@ void zkhaForwarderOnLeaderChange(void) {
 }
 
 int zkhaForwarderCommandSupported(client *c) {
-    uint64_t unsafe_categories = ACL_CATEGORY_TRANSACTION | ACL_CATEGORY_SCRIPTING | ACL_CATEGORY_PUBSUB |
-                                 ACL_CATEGORY_ADMIN | ACL_CATEGORY_CONNECTION;
-    if (c->cmd->flags & (CMD_BLOCKING | CMD_PUBSUB | CMD_ADMIN | CMD_MODULE)) return 0;
-    if (c->cmd->acl_categories & unsafe_categories) return 0;
+    if (strcasecmp(c->cmd->fullname, "set") && strcasecmp(c->cmd->fullname, "incr")) return 0;
+    if (c->flag.multi) return 0;
     if (c->db->id != 0) return 0;
     return 1;
 }
 
 int zkhaForwarderEnqueue(client *c) {
-    if (!forwarder.initialized || zkhaCurrentRole() != ZK_ROLE_FOLLOWER || !forwarder.host[0]) {
+    if (!forwarder.initialized || !zkhaAuthorityValid() || zkhaCurrentRole() != ZK_ROLE_FOLLOWER ||
+        !forwarder.host[0]) {
         addReplyError(c, "-NOT_LEADER no valid leader");
         return C_ERR;
     }
@@ -448,8 +466,8 @@ void zkhaForwarderShutdown(void) {
     if (!forwarder.initialized || forwarder.stopping) return;
     forwarder.stopping = 1;
     for (int i = 0; i < forwarder.pool_size; i++) {
-        clearQueued(&forwarder.pool[i], "-NOT_LEADER server stopping", 0);
         closeForwardConnection(&forwarder.pool[i], "-NOT_LEADER server stopping", 0);
+        clearQueued(&forwarder.pool[i], "-NOT_LEADER server stopping", 0);
         listRelease(forwarder.pool[i].queue);
         listRelease(forwarder.pool[i].pending);
         sdsfree(forwarder.pool[i].outbuf);

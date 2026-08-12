@@ -16,6 +16,7 @@ void zkhaLeaderStateInit(void);
 void zkhaLeaderStateReset(void);
 void zkhaCloseWriteGate(const char *reason);
 void zkhaFenceWritesFromAnyThread(void);
+void zkhaSuspendAuthorityFromAnyThread(void);
 void zkhaInvalidateSessionFromAnyThread(void);
 void zkhaOpenWriteGate(const char *reason);
 void zkhaSetConnecting(uint64_t session_generation, unsigned long long session_id);
@@ -28,6 +29,7 @@ void zkhaSetRole(zkhaRole role,
 void zkhaSetStopping(void);
 
 int zkhaCanAcceptWrite(void);
+int zkhaAuthorityValid(void);
 int zkhaIsLeader(void);
 zkhaRole zkhaCurrentRole(void);
 uint64_t zkhaRoleGeneration(void);

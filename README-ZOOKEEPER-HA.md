@@ -97,6 +97,25 @@ zk-forward-reconnect-delay-ms 500
 zk-replication-mode external-primary
 ```
 
+`zk-connect` supports a ZooKeeper ensemble. Production should list every member, for example:
+
+```text
+zk-connect 10.1.1.10:2181,10.2.1.10:2181,10.3.1.10:2181
+```
+
+The adapter fails closed during a recoverable disconnect but keeps the same ZooKeeper Session while the C client
+moves to another ensemble member. After reconnect it verifies the existing ephemeral sequential node and election
+result before reopening the `SET`/`INCR` gate. Only an expired Session or authentication failure creates a new
+Session and a new election sequence.
+
+ZooKeeper HA manages only top-level `SET` and `INCR`. Other commands remain on the original Valkey/dual-active
+path and are never sent through the ZooKeeper forwarding pool. `SET`/`INCR` inside `MULTI` or scripts are not
+split out for forwarding. When a client pipelines an ordinary command behind a forwarded command, the ordinary
+command waits until earlier forwarded replies complete, preserving RESP reply order.
+
+With this strict command allowlist, `zk-forward-reads` does not cause `GET` or any other read command to be
+proxied. It is retained as a compatible configuration item, but reads always use the original path.
+
 启用 HA 时 node ID、announce endpoint 和绝对 election path 必须有效。ZooKeeper 暂时不可达不会阻止进程启动，但节点保持 fenced，绝不退化为本地可写。
 
 ## 暂不支持或受限的 Follower 命令

@@ -77,17 +77,9 @@ void zkhaClientDisconnected(uint64_t client_id) {
     if (zkha_started) zkhaForwarderCancelClient(client_id);
 }
 
-static int followerStatefulCommand(client *c) {
-    const char *name = c->cmd->fullname;
-    static const char *unsupported[] = {
-        "multi", "exec", "discard", "watch", "unwatch", "eval",
-        "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro", "subscribe",
-        "psubscribe", "ssubscribe", "unsubscribe", "punsubscribe", "sunsubscribe", "monitor",
-        "client", "config", "cluster", "module", "replicaof", "slaveof",
-        "select", NULL};
-    for (int i = 0; unsupported[i]; i++)
-        if (!strcasecmp(name, unsupported[i])) return 1;
-    return 0;
+static int zkhaManagedCommand(client *c) {
+    if (c->flag.multi) return 0;
+    return !strcasecmp(c->cmd->fullname, "set") || !strcasecmp(c->cmd->fullname, "incr");
 }
 
 int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
@@ -97,6 +89,21 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
         zkhaCloseWriteGate("external HA requested local replication role change");
         zkhaReplicationPrepareRoleChange();
         return 0;
+    }
+    if (!zkhaManagedCommand(c)) {
+        /* Do not let a local command overtake an earlier asynchronous SET/INCR
+         * reply on the same RESP connection. Once forwarding drains, re-run
+         * this command through the original Valkey/dual-active path. */
+        if (zkhaForwarderHasPending(c->id)) {
+            c->zkha_waiting_forward = 1;
+            blockPostponeClient(c);
+            return 1;
+        }
+        return 0;
+    }
+    if (!zkhaAuthorityValid()) {
+        addReplyError(c, "-NOT_LEADER no valid leader");
+        return 1;
     }
     zkhaRole role = zkhaCurrentRole();
 
@@ -115,32 +122,22 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
     }
 
     if (role == ZK_ROLE_FOLLOWER) {
-        if (followerStatefulCommand(c)) {
-            addReplyError(c, "-NOT_LEADER command is stateful or unsupported on follower");
-            return 1;
-        }
-        if (is_write_command && !server.zk_forward_writes) {
+        if (!server.zk_forward_writes) {
             addReplyError(c, "-NOT_LEADER write forwarding disabled");
             return 1;
         }
-        int forward = (is_write_command && server.zk_forward_writes) ||
-                      (is_read_command && server.zk_forward_reads) || zkhaForwarderHasPending(c->id);
-        if (forward) {
-            zkhaForwarderEnqueue(c);
-            return 1;
-        }
-        return 0;
-    }
-
-    if (is_write_command || (is_read_command && server.zk_forward_reads)) {
-        addReplyError(c, "-NOT_LEADER no valid leader");
+        zkhaForwarderEnqueue(c);
         return 1;
     }
-    return 0;
+
+    UNUSED(is_write_command);
+    UNUSED(is_read_command);
+    addReplyError(c, "-NOT_LEADER no valid leader");
+    return 1;
 }
 
 int zkhaVerifyLocalWrite(client *c, int is_write_command) {
-    if (!server.zk_ha_enabled || !is_write_command) return 0;
+    if (!server.zk_ha_enabled || !is_write_command || !zkhaManagedCommand(c)) return 0;
     if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
         (!strcasecmp(c->cmd->fullname, "replicaof") || !strcasecmp(c->cmd->fullname, "slaveof")))
         return 0;
@@ -173,6 +170,7 @@ sds zkhaAppendInfo(sds info) {
                         "zk_role:%s\r\n"
                         "zk_session_generation:%llu\r\n"
                         "zk_role_generation:%llu\r\n"
+                        "zk_authority_valid:%d\r\n"
                         "zk_write_gate:%d\r\n"
                         "zk_leader_node_id:%s\r\n"
                         "zk_leader_host:%s\r\n"
@@ -190,7 +188,8 @@ sds zkhaAppendInfo(sds info) {
                         server.zk_ha_enabled, state_name, zkhaSessionId(),
                         server.zk_election_path ? server.zk_election_path : "", zkhaElectionNode(),
                         zkhaRoleName(zkhaCurrentRole()), (unsigned long long)zkhaSessionGeneration(),
-                        (unsigned long long)zkhaRoleGeneration(), zkhaCanAcceptWrite(), zkhaLeaderNodeId(), host, port,
+                        (unsigned long long)zkhaRoleGeneration(), zkhaAuthorityValid(), zkhaCanAcceptWrite(),
+                        zkhaLeaderNodeId(), host, port,
                         zkhaForwarderConnectionCount(), zkhaForwarderPendingCount(), zkhaForwarderQueuedCount(),
                         zkhaForwarderBatchTotal(), zkhaForwarderBeforeSleepFlushTotal(),
                         zkhaForwarderTimeoutTotal(), zkhaLeaderChangeTotal(),
