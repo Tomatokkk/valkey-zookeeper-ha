@@ -33,10 +33,10 @@ reply="$($VALKEY_CLI -p "$old_leader" --raw SET zkha:expired-session rejected 2>
 [[ "$reply" == *NOT_LEADER* ]] || { echo "SET was not fenced while ZooKeeper authority was unavailable: $reply" >&2; exit 1; }
 reply="$($VALKEY_CLI -p "$old_leader" --raw INCR zkha:expired-session-counter 2>&1 || true)"
 [[ "$reply" == *NOT_LEADER* ]] || { echo "INCR was not fenced while ZooKeeper authority was unavailable: $reply" >&2; exit 1; }
-
-# Unmanaged commands must remain on the original Valkey/dual-active path even
-# while ZooKeeper authority is unavailable.
-assert_eq "$($VALKEY_CLI -p "$old_leader" --raw HSET zkha:unmanaged-local field ok)" 1
+reply="$($VALKEY_CLI -p "$old_leader" --raw HSET zkha:expired-hash field rejected 2>&1 || true)"
+[[ "$reply" == *NOT_LEADER* ]] || { echo "HSET was not fenced while ZooKeeper authority was unavailable: $reply" >&2; exit 1; }
+reply="$($VALKEY_CLI -p "$old_leader" --raw GET zkha:expired-session 2>&1 || true)"
+[[ "$reply" == *NOT_LEADER* ]] || { echo "GET fell back to local data without ZooKeeper authority: $reply" >&2; exit 1; }
 
 # Keep ZooKeeper quorum running while this client is isolated beyond the
 # negotiated 10s Session timeout, then restore client connectivity.

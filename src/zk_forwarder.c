@@ -1,6 +1,7 @@
 #include "server.h"
 #include "connection.h"
 #include "zk_forwarder.h"
+#include "zkha.h"
 #include "zk_leader_state.h"
 #include "zk_pending.h"
 
@@ -380,10 +381,7 @@ void zkhaForwarderOnLeaderChange(void) {
 }
 
 int zkhaForwarderCommandSupported(client *c) {
-    if (strcasecmp(c->cmd->fullname, "set") && strcasecmp(c->cmd->fullname, "incr")) return 0;
-    if (c->flag.multi) return 0;
-    if (c->db->id != 0) return 0;
-    return 1;
+    return zkhaCommandForwardable(c);
 }
 
 int zkhaForwarderEnqueue(client *c) {
