@@ -7,13 +7,18 @@ trap 'rc=$?; ((rc)) && dump_logs; "$TEST_ROOT/scripts/zkha/stop_nodes.sh" >/dev/
 start_test_cluster
 leader="$(leader_port)"
 assert_eq "$($VALKEY_CLI -p "$leader" --raw SET replicated:value before-failover)" OK
+leader_offset="$($VALKEY_CLI -p "$leader" --raw INFO replication | awk -F: '$1=="primary_repl_offset" {gsub(/\r/,"",$2);print $2}')"
 for port in $ZKHA_PORTS; do
     [[ "$port" == "$leader" ]] && continue
     for _ in {1..100}; do
-        [[ "$($VALKEY_CLI -p "$port" --raw GET replicated:value 2>/dev/null || true)" == before-failover ]] && break
+        replica_offset="$($VALKEY_CLI -p "$port" --raw INFO replication | awk -F: '$1=="slave_repl_offset" || $1=="primary_repl_offset" {gsub(/\r/,"",$2);print $2;exit}')"
+        [[ -n "$replica_offset" && "$replica_offset" -ge "$leader_offset" ]] && break
         sleep 0.1
     done
-    assert_eq "$($VALKEY_CLI -p "$port" --raw GET replicated:value)" before-failover
+    [[ -n "${replica_offset:-}" && "$replica_offset" -ge "$leader_offset" ]] || {
+        echo "replica $port did not reach leader offset $leader_offset" >&2
+        exit 1
+    }
 done
 kill -9 "$(cat "$ZKHA_RUNTIME/pids/node-$leader.pid")"
 rm -f "$ZKHA_RUNTIME/pids/node-$leader.pid"

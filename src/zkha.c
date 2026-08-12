@@ -77,9 +77,44 @@ void zkhaClientDisconnected(uint64_t client_id) {
     if (zkha_started) zkhaForwarderCancelClient(client_id);
 }
 
-static int zkhaManagedCommand(client *c) {
-    if (c->flag.multi) return 0;
-    return !strcasecmp(c->cmd->fullname, "set") || !strcasecmp(c->cmd->fullname, "incr");
+static const char *zkhaUnsupportedCommandReason(client *c) {
+    uint64_t categories = c->cmd->acl_categories;
+    const char *name = c->cmd->fullname;
+    if (c->cmd->flags & CMD_BLOCKING) return "blocking command";
+    if (c->cmd->flags & CMD_PUBSUB) return "Pub/Sub command";
+    if (c->cmd->flags & CMD_MODULE) return "module command";
+    if (categories & ACL_CATEGORY_TRANSACTION) return "transaction command";
+    if (categories & ACL_CATEGORY_SCRIPTING) return "scripting command";
+    if (!strcasecmp(name, "flushdb") || !strcasecmp(name, "flushall"))
+        return "destructive server command";
+    if (c->db->id != 0) return "non-zero database";
+    if (!strcasecmp(name, "copy")) {
+        for (int i = 3; i < c->argc; i++) {
+            if (!strcasecmp(c->argv[i]->ptr, "db")) return "cross-database or remote-data command";
+        }
+    }
+    if (!strcasecmp(name, "move") || !strcasecmp(name, "swapdb") || !strcasecmp(name, "migrate"))
+        return "cross-database or remote-data command";
+
+    /* Authentication and harmless stateless protocol commands remain
+     * available on every node. HELLO/RESET and other connection-state
+     * commands would require a client-affine upstream protocol session. */
+    if (!strcasecmp(name, "auth") || !strcasecmp(name, "ping") || !strcasecmp(name, "echo") ||
+        !strcasecmp(name, "quit"))
+        return NULL;
+    if ((categories & ACL_CATEGORY_CONNECTION) &&
+        (strstr(name, "client|") == name || !strcasecmp(name, "select") || !strcasecmp(name, "readonly") ||
+         !strcasecmp(name, "readwrite") || !strcasecmp(name, "asking") || !strcasecmp(name, "hello") ||
+         !strcasecmp(name, "reset")))
+        return "connection-state command";
+    if (!strcasecmp(name, "monitor")) return "streaming command";
+    return NULL;
+}
+
+int zkhaCommandForwardable(client *c) {
+    if (zkhaUnsupportedCommandReason(c)) return 0;
+    if (c->cmd->flags & CMD_ADMIN) return 0;
+    return c->cmd->flags & (CMD_WRITE | CMD_READONLY | CMD_MAY_REPLICATE);
 }
 
 int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
@@ -90,21 +125,35 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
         zkhaReplicationPrepareRoleChange();
         return 0;
     }
-    if (!zkhaManagedCommand(c)) {
-        /* Do not let a local command overtake an earlier asynchronous SET/INCR
-         * reply on the same RESP connection. Once forwarding drains, re-run
-         * this command through the original Valkey/dual-active path. */
-        if (zkhaForwarderHasPending(c->id)) {
-            c->zkha_waiting_forward = 1;
-            blockPostponeClient(c);
-            return 1;
-        }
+
+    /* Do not let any local reply overtake an earlier asynchronous forwarded
+     * reply on the same RESP connection. Once forwarding drains, re-run this
+     * command through the classifier. */
+    if (zkhaForwarderHasPending(c->id)) {
+        c->zkha_waiting_forward = 1;
+        blockPostponeClient(c);
+        return 1;
+    }
+
+    const char *unsupported_reason = zkhaUnsupportedCommandReason(c);
+    if (unsupported_reason) {
+        addReplyErrorFormat(c, "-ZKHA_UNSUPPORTED %s is unsupported while ZooKeeper HA is enabled",
+                            unsupported_reason);
+        return 1;
+    }
+
+    int forwardable = zkhaCommandForwardable(c);
+    if (!forwardable) {
+        /* Authentication/protocol commands and node-local administration are
+         * deliberately never sent through the business-command proxy. */
         return 0;
     }
+
     if (!zkhaAuthorityValid()) {
         addReplyError(c, "-NOT_LEADER no valid leader");
         return 1;
     }
+
     zkhaRole role = zkhaCurrentRole();
 
     if (role == ZK_ROLE_LEADER) {
@@ -122,7 +171,7 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
     }
 
     if (role == ZK_ROLE_FOLLOWER) {
-        if (!server.zk_forward_writes) {
+        if (is_write_command && !server.zk_forward_writes) {
             addReplyError(c, "-NOT_LEADER write forwarding disabled");
             return 1;
         }
@@ -137,7 +186,7 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
 }
 
 int zkhaVerifyLocalWrite(client *c, int is_write_command) {
-    if (!server.zk_ha_enabled || !is_write_command || !zkhaManagedCommand(c)) return 0;
+    if (!server.zk_ha_enabled || !is_write_command) return 0;
     if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
         (!strcasecmp(c->cmd->fullname, "replicaof") || !strcasecmp(c->cmd->fullname, "slaveof")))
         return 0;

@@ -6,15 +6,15 @@
 
 每个节点在 `/valkey/leader` 下创建 `EPHEMERAL | SEQUENCE` 节点。序号最小者成为 ZooKeeper Leader；Follower 只对自己的前驱节点注册一次性数据 watch。角色重新计算后节点会更新自身临时节点的版本，使新 Leader endpoint 沿前驱链逐级传播，避免所有 Follower 同时监听 Leader。任何断连、Session 过期、选举节点丢失、endpoint 不可确认或 shutdown 都先关闭原子 write gate。
 
-Leader 的普通写命令走原生本地执行路径。Follower 根据 Valkey 8.1.9 的 `CMD_WRITE` 标志识别写命令，把 `argc/argv` 编码成完整 RESP 请求，通过异步 TCP 连接池 Batch/Pipeline 到 Leader。每个客户端固定映射到一条连接，响应按连接 FIFO 返回。Pending 只保存客户端 ID；客户端提前断开后响应被安全丢弃。
+Leader 的普通非阻塞数据读写命令走原生本地执行路径。Follower 根据 Valkey 8.1.9 的命令标志分类，把普通数据读写的 `argc/argv` 编码成完整 RESP 请求，通过异步 TCP 连接池 Batch/Pipeline 到 Leader。每个客户端固定映射到一条连接，响应按连接 FIFO 返回。Pending 只保存客户端 ID；客户端提前断开后响应被安全丢弃。
 
 ## 一致性边界
 
 - `zk-replication-mode disabled`：只做选主、fencing 和请求转发。Leader 切换后不保证新 Leader 拥有旧 Leader 的数据。
 - `zk-replication-mode valkey-replica`：ZooKeeper Leader 调用原生接口成为 Valkey primary，Follower 跟随当前 Leader。Valkey 复制仍是异步复制，故障时存在 RPO 窗口。
 - `zk-replication-mode external-primary`：面向双中心已有主从 HA 的模式。只有中心内当前 primary 注册 ZooKeeper 临时顺序节点；replica 只观察全局 Leader，不参加竞争。中心内主从切换由外部 HA 管理，新 primary 自动注册成为候选；ZKHA 不调用 `REPLICAOF` 强制调整主从。
-- 本方案不是 Raft，不保证零 RPO，不提供强一致读，也没有多数派日志 commit。
-- `zk-forward-reads no` 时，Follower 普通读默认读本地数据；在复制模式下可能读到旧数据。
+- 本方案不是 Raft，不保证零 RPO，也没有多数派日志 commit。ZK authority 有效时，业务数据读统一到当前 Leader，避免 Follower 本地旧读；这不等同于 Raft 的多数派线性一致性提交。
+- `zk-forward-reads` 仅为配置兼容保留；启用 ZKHA 后，Follower 的普通数据读始终代理到 Leader。
 
 ## 构建
 
@@ -105,29 +105,32 @@ zk-connect 10.1.1.10:2181,10.2.1.10:2181,10.3.1.10:2181
 
 The adapter fails closed during a recoverable disconnect but keeps the same ZooKeeper Session while the C client
 moves to another ensemble member. After reconnect it verifies the existing ephemeral sequential node and election
-result before reopening the `SET`/`INCR` gate. Only an expired Session or authentication failure creates a new
+result before reopening the data-command gate. Only an expired Session or authentication failure creates a new
 Session and a new election sequence.
 
-ZooKeeper HA manages only top-level `SET` and `INCR`. Other commands remain on the original Valkey/dual-active
-path and are never sent through the ZooKeeper forwarding pool. `SET`/`INCR` inside `MULTI` or scripts are not
-split out for forwarding. When a client pipelines an ordinary command behind a forwarded command, the ordinary
-command waits until earlier forwarded replies complete, preserving RESP reply order.
-
-With this strict command allowlist, `zk-forward-reads` does not cause `GET` or any other read command to be
-proxied. It is retained as a compatible configuration item, but reads always use the original path.
+ZooKeeper HA manages ordinary top-level, non-blocking data reads and writes by command flags rather than a
+`SET`/`INCR` name allowlist. A Follower never executes these commands against its local dataset: it either proxies
+them to the valid Leader or returns `NOT_LEADER`. Commands inside transactions or scripts are not split out for
+forwarding. When a client pipelines a local command behind a forwarded command, the local command waits until
+earlier forwarded replies complete, preserving RESP reply order. `zk-forward-reads` remains a compatible
+configuration item but no longer changes routing.
 
 启用 HA 时 node ID、announce endpoint 和绝对 election path 必须有效。ZooKeeper 暂时不可达不会阻止进程启动，但节点保持 fenced，绝不退化为本地可写。
 
-## 暂不支持或受限的 Follower 命令
+## 暂不支持或受限的命令
 
-Leader 保持原生 Valkey 行为。Follower 明确拒绝依赖连接状态或无法安全复用池连接的类别：
+为避免共享代理连接污染会话状态，启用 ZKHA 后，Leader 和 Follower 都明确拒绝当前无法安全代理的复杂类别：
 
 - MULTI/EXEC/DISCARD、WATCH/UNWATCH；
 - EVAL/EVALSHA、FCALL 及只读变体；
 - Pub/Sub、阻塞命令、MONITOR；
-- CLIENT、CONFIG 写操作、CLUSTER、MODULE；
-- REPLICAOF/SLAVEOF、SELECT；
-- 模块自定义命令和非 0 DB 的转发写。
+- CLIENT 状态操作、HELLO/RESET、SELECT/READONLY/READWRITE/ASKING；
+- 跨 DB 或远端数据命令，以及非 0 DB 数据命令；
+- 模块自定义命令；
+- FLUSHDB/FLUSHALL 等明确禁止的破坏性管理写操作。
+
+INFO、CONFIG 查询等节点管理命令永远不进入代理池，按节点本地语义执行；Follower 上带标准
+`CMD_WRITE` 标志的本地管理写仍会被 write gate 拒绝。AUTH、PING、ECHO、QUIT 等无状态协议命令保留本地执行。
 
 当前 Leader 连接池未实现上游 ACL/TLS 握手，因此带认证或仅 TLS 的部署需要增加独立 forward-auth/TLS 配置后再启用。RESP2 与常规 RESP3 标量、Bulk、数组、Map、Set、Attribute 帧均可解析；RESP3 streamed aggregate/string 被视为无效上游响应并断开连接，避免错配。
 
@@ -139,7 +142,7 @@ tests/zkha/run_all.sh
 
 本仓库的实际构建与集成测试记录见 [`docs/zkha-test-results.md`](docs/zkha-test-results.md)。
 
-单项脚本覆盖选举、Follower 转发、Pipeline FIFO、Leader 退出、Pending 清理和原生复制协调。真实 Session 过期必须只隔离 Leader 到 ZooKeeper 的链路；脚本要求提供环境相关的隔离/恢复命令，未提供时返回 77（SKIP），不会把删除 znode 冒充 Session 过期：
+单项脚本覆盖选举、各数据结构的普通读写代理、复杂命令分类拒绝、Pipeline FIFO、Leader 退出、Pending 清理和原生复制协调。真实 Session 过期必须只隔离 Leader 到 ZooKeeper 的链路；脚本要求提供环境相关的隔离/恢复命令，未提供时返回 77（SKIP），不会把删除 znode 冒充 Session 过期：
 
 ```bash
 ZKHA_SESSION_EXPIRE_CMD='your isolate command using $ZKHA_LEADER_PID' \
