@@ -50,7 +50,7 @@ int zkhaInit(void) {
     zkhaReplicationInit();
     zkhaForwarderInit();
     zkha_started = 1;
-    if (zkhaAdapterStart() == C_ERR) {
+    if (zkhaAdapterStart(zkhaReplicationElectionEligible()) == C_ERR) {
         serverLog(LL_WARNING, "ZooKeeperHA failed to initialize adapter; writes remain fenced");
         return C_ERR;
     }
@@ -92,6 +92,12 @@ static int followerStatefulCommand(client *c) {
 
 int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
     if (!server.zk_ha_enabled) return 0;
+    if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
+        (!strcasecmp(c->cmd->fullname, "replicaof") || !strcasecmp(c->cmd->fullname, "slaveof"))) {
+        zkhaCloseWriteGate("external HA requested local replication role change");
+        zkhaReplicationPrepareRoleChange();
+        return 0;
+    }
     zkhaRole role = zkhaCurrentRole();
 
     if (role == ZK_ROLE_LEADER) {
@@ -135,6 +141,14 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
 
 int zkhaVerifyLocalWrite(client *c, int is_write_command) {
     if (!server.zk_ha_enabled || !is_write_command) return 0;
+    if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
+        (!strcasecmp(c->cmd->fullname, "replicaof") || !strcasecmp(c->cmd->fullname, "slaveof")))
+        return 0;
+    if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
+        !zkhaReplicationElectionEligible()) {
+        addReplyError(c, "-NOT_LEADER local node is not external primary");
+        return 1;
+    }
     if (!zkhaCanAcceptWrite()) {
         addReplyError(c, "-NOT_LEADER leader changed");
         return 1;
@@ -171,6 +185,7 @@ sds zkhaAppendInfo(sds info) {
                         "zk_forward_timeout_total:%lld\r\n"
                         "zk_leader_change_total:%lld\r\n"
                         "zk_replication_mode:%s\r\n"
+                        "zk_election_eligible:%d\r\n"
                         "zk_replication_ready:%d\r\n",
                         server.zk_ha_enabled, state_name, zkhaSessionId(),
                         server.zk_election_path ? server.zk_election_path : "", zkhaElectionNode(),
@@ -179,6 +194,10 @@ sds zkhaAppendInfo(sds info) {
                         zkhaForwarderConnectionCount(), zkhaForwarderPendingCount(), zkhaForwarderQueuedCount(),
                         zkhaForwarderBatchTotal(), zkhaForwarderBeforeSleepFlushTotal(),
                         zkhaForwarderTimeoutTotal(), zkhaLeaderChangeTotal(),
-                        server.zk_replication_mode == ZKHA_REPLICATION_VALKEY_REPLICA ? "valkey-replica" : "disabled",
+                        server.zk_replication_mode == ZKHA_REPLICATION_VALKEY_REPLICA
+                            ? "valkey-replica"
+                            : server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY ? "external-primary"
+                                                                                              : "disabled",
+                        zkhaReplicationElectionEligible(),
                         zkhaReplicationReady());
 }

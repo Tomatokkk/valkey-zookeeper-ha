@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
-tests=(test_election.sh test_forwarding.sh test_pipeline_fifo.sh test_leader_exit.sh test_session_expire.sh test_pending_cleanup.sh test_replication_mode.sh)
+tests=(test_election.sh test_forwarding.sh test_pipeline_fifo.sh test_leader_exit.sh test_session_expire.sh test_pending_cleanup.sh test_replication_mode.sh test_external_primary.sh)
 failed=0 skipped=0
 for test in "${tests[@]}"; do
     echo "===== $test ====="

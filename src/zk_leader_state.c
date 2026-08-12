@@ -82,9 +82,18 @@ void zkhaSetConnecting(uint64_t session_generation, unsigned long long session_i
     atomic_store_explicit(&state.session_generation, session_generation, memory_order_release);
     state.session_id = session_id;
     if (oldrole != ZK_ROLE_STOPPING) {
+        int had_endpoint = state.leader_port > 0 || state.leader_host[0] != '\0';
+        state.election_node[0] = '\0';
+        state.leader_node_id[0] = '\0';
+        state.leader_host[0] = '\0';
+        state.leader_port = 0;
         atomic_store_explicit(&state.role, ZK_ROLE_CONNECTING, memory_order_release);
         if (oldrole != ZK_ROLE_CONNECTING) {
             atomic_fetch_add_explicit(&state.role_generation, 1, memory_order_acq_rel);
+            if (had_endpoint) {
+                atomic_fetch_add_explicit(&state.endpoint_generation, 1, memory_order_acq_rel);
+                state.leader_change_total++;
+            }
             serverLog(LL_NOTICE,
                       "ZooKeeperHA authority lost: node_id=%s previous_role=%s session_generation=%llu role_generation=%llu",
                       server.zk_node_id, zkhaRoleName(oldrole), (unsigned long long)session_generation,
@@ -107,6 +116,11 @@ void zkhaSetRole(zkhaRole role,
                  int leader_port) {
     if (zkhaCurrentRole() == ZK_ROLE_STOPPING) return;
     if (session_generation != zkhaSessionGeneration()) return;
+    if (role == ZK_ROLE_LEADER && server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
+        !zkhaReplicationElectionEligible()) {
+        zkhaCloseWriteGate("stale ZooKeeper leader event for non-primary node");
+        return;
+    }
 
     zkhaRole oldrole = zkhaCurrentRole();
     int endpoint_changed = endpointChanged(leader_host, leader_port);

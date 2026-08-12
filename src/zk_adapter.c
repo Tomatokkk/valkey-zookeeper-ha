@@ -21,6 +21,7 @@ typedef enum zkhaAdapterEventType {
 typedef struct zkhaAdapterEvent {
     zkhaAdapterEventType type;
     uint64_t session_generation;
+    uint64_t registration_generation;
     unsigned long long session_id;
     zkhaRole role;
     int zk_error;
@@ -42,6 +43,10 @@ typedef struct zkhaAdapterState {
     int stopping;
     int recheck;
     int session_invalid;
+    int election_eligible;
+    uint64_t registration_generation;
+    uint64_t registration_reset_requested;
+    uint64_t registration_reset_completed;
     zhandle_t *zh;
     uint64_t session_generation;
     char self_path[512];
@@ -81,10 +86,11 @@ static void postError(uint64_t generation, int rc, const char *message) {
     postEvent(event);
 }
 
-static void postRole(uint64_t generation, const zkhaElectionResult *result) {
+static void postRole(uint64_t generation, uint64_t registration_generation, const zkhaElectionResult *result) {
     zkhaAdapterEvent *event = zcalloc(sizeof(*event));
     event->type = ZKHA_EVENT_ROLE;
     event->session_generation = generation;
+    event->registration_generation = registration_generation;
     event->role = result->is_leader ? ZK_ROLE_LEADER : ZK_ROLE_FOLLOWER;
     snprintf(event->election_node, sizeof(event->election_node), "%s", result->election_node);
     snprintf(event->leader_node_id, sizeof(event->leader_node_id), "%s", result->leader_node_id);
@@ -140,6 +146,14 @@ static void predecessorWatcher(zhandle_t *zh, int type, int state, const char *p
     if (type == ZOO_DELETED_EVENT || type == ZOO_CHANGED_EVENT) wakeWorker(0);
 }
 
+static void electionChildrenWatcher(zhandle_t *zh, int type, int state, const char *path, void *watcherCtx) {
+    UNUSED(state);
+    UNUSED(path);
+    UNUSED(watcherCtx);
+    if (!isCurrentHandle(zh)) return;
+    if (type == ZOO_CHILD_EVENT) wakeWorker(0);
+}
+
 /* Bump our ephemeral node version after every election evaluation. Successors
  * watch only their immediate predecessor, so this propagates a new leader
  * endpoint down the candidate chain without creating a herd on the leader. */
@@ -191,6 +205,39 @@ static int sessionInvalid(void) {
     return invalid;
 }
 
+static int electionEligible(void) {
+    int eligible;
+    pthread_mutex_lock(&adapter.mutex);
+    eligible = adapter.election_eligible;
+    pthread_mutex_unlock(&adapter.mutex);
+    return eligible;
+}
+
+static uint64_t registrationGeneration(void) {
+    uint64_t generation;
+    pthread_mutex_lock(&adapter.mutex);
+    generation = adapter.registration_generation;
+    pthread_mutex_unlock(&adapter.mutex);
+    return generation;
+}
+
+static uint64_t registrationResetPending(void) {
+    uint64_t pending;
+    pthread_mutex_lock(&adapter.mutex);
+    pending = adapter.registration_reset_requested != adapter.registration_reset_completed
+                  ? adapter.registration_reset_requested
+                  : 0;
+    pthread_mutex_unlock(&adapter.mutex);
+    return pending;
+}
+
+static void registrationResetComplete(uint64_t reset_generation) {
+    pthread_mutex_lock(&adapter.mutex);
+    if (reset_generation > adapter.registration_reset_completed)
+        adapter.registration_reset_completed = reset_generation;
+    pthread_mutex_unlock(&adapter.mutex);
+}
+
 static void *adapterWorker(void *unused) {
     UNUSED(unused);
     while (1) {
@@ -233,6 +280,50 @@ static void *adapterWorker(void *unused) {
             if (zoo_state(zh) != ZOO_CONNECTED_STATE) {
                 postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
                 if (waitWorker(250)) goto stop;
+                continue;
+            }
+            uint64_t reset_generation = registrationResetPending();
+            if (reset_generation) {
+                if (adapter.self_path[0]) {
+                    rc = zoo_delete(zh, adapter.self_path, -1);
+                    if (rc != ZOK && rc != ZNONODE) {
+                        postError(generation, rc, "unable to reset election registration");
+                        if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                        continue;
+                    }
+                    adapter.self_path[0] = '\0';
+                }
+                registrationResetComplete(reset_generation);
+            }
+            uint64_t registration_generation = registrationGeneration();
+            if (!electionEligible()) {
+                if (adapter.self_path[0]) {
+                    rc = zoo_delete(zh, adapter.self_path, -1);
+                    if (rc != ZOK && rc != ZNONODE) {
+                        postError(generation, rc, "unable to withdraw ineligible election node");
+                        if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                        continue;
+                    }
+                    adapter.self_path[0] = '\0';
+                }
+
+                zkhaElectionResult observed;
+                rc = zkhaObserveElection(zh, electionChildrenWatcher, NULL, &observed);
+                if (rc != ZOK) {
+                    postError(generation, rc, "unable to observe election candidates");
+                    if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                    continue;
+                }
+                if (observed.has_leader)
+                    postRole(generation, registration_generation, &observed);
+                else
+                    postConnecting(generation, client_id ? (unsigned long long)client_id->client_id : 0);
+
+                while (!sessionInvalid() && !electionEligible()) {
+                    int triggered = 0;
+                    if (waitElection(&triggered)) goto stop;
+                    if (triggered) break;
+                }
                 continue;
             }
             if (!adapter.self_path[0]) {
@@ -278,7 +369,7 @@ static void *adapterWorker(void *unused) {
                 if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
                 continue;
             }
-            postRole(generation, &result);
+            postRole(generation, registration_generation, &result);
 
             /* Do not re-register the one-shot predecessor watch in a polling
              * loop. Periodically verify only our own ephemeral node and stay
@@ -339,8 +430,9 @@ static void adapterPipeReadable(struct aeEventLoop *eventLoop, int fd, void *cli
                       server.zk_node_id, (unsigned long long)event->session_generation, event->session_id,
                       server.zk_connect);
         } else if (event->type == ZKHA_EVENT_ROLE) {
-            zkhaSetRole(event->role, event->session_generation, event->election_node, event->leader_node_id,
-                        event->leader_host, event->leader_port);
+            if (event->registration_generation == registrationGeneration())
+                zkhaSetRole(event->role, event->session_generation, event->election_node, event->leader_node_id,
+                            event->leader_host, event->leader_port);
         } else {
             serverLog(LL_WARNING,
                       "ZooKeeperHA adapter error: node_id=%s session_generation=%llu zk_error=%d message=%s",
@@ -351,12 +443,14 @@ static void adapterPipeReadable(struct aeEventLoop *eventLoop, int fd, void *cli
     }
 }
 
-int zkhaAdapterStart(void) {
+int zkhaAdapterStart(int election_eligible) {
     memset(&adapter, 0, sizeof(adapter));
     adapter.pipefd[0] = adapter.pipefd[1] = -1;
     pthread_mutex_init(&adapter.mutex, NULL);
     pthread_mutex_init(&adapter.event_mutex, NULL);
     pthread_cond_init(&adapter.cond, NULL);
+    adapter.election_eligible = election_eligible;
+    adapter.registration_generation = 1;
     if (pipe(adapter.pipefd) == -1) return C_ERR;
     fcntl(adapter.pipefd[0], F_SETFL, fcntl(adapter.pipefd[0], F_GETFL) | O_NONBLOCK);
     fcntl(adapter.pipefd[1], F_SETFL, fcntl(adapter.pipefd[1], F_GETFL) | O_NONBLOCK);
@@ -366,6 +460,35 @@ int zkhaAdapterStart(void) {
     if (pthread_create(&adapter.thread, NULL, adapterWorker, NULL) != 0) return C_ERR;
     adapter.started = 1;
     return C_OK;
+}
+
+void zkhaAdapterSetElectionEligible(int election_eligible) {
+    if (!adapter.started) return;
+    pthread_mutex_lock(&adapter.mutex);
+    if (adapter.election_eligible != election_eligible) {
+        adapter.election_eligible = election_eligible;
+        adapter.recheck = 1;
+        pthread_cond_signal(&adapter.cond);
+    }
+    pthread_mutex_unlock(&adapter.mutex);
+    if (!election_eligible) zkhaFenceWritesFromAnyThread();
+}
+
+void zkhaAdapterResetElectionRegistration(void) {
+    if (!adapter.started) return;
+    pthread_mutex_lock(&adapter.mutex);
+    adapter.election_eligible = 0;
+    adapter.registration_generation++;
+    adapter.registration_reset_requested++;
+    adapter.recheck = 1;
+    pthread_cond_signal(&adapter.cond);
+    pthread_mutex_unlock(&adapter.mutex);
+    zkhaFenceWritesFromAnyThread();
+}
+
+int zkhaAdapterRegistrationResetPending(void) {
+    if (!adapter.started) return 0;
+    return registrationResetPending();
 }
 
 void zkhaAdapterShutdown(void) {

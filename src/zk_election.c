@@ -94,6 +94,7 @@ int zkhaRunElection(zhandle_t *zh, const char *self_path, zkhaElectionResult *re
     }
 
     memset(result, 0, sizeof(*result));
+    result->has_leader = 1;
     snprintf(result->election_node, sizeof(result->election_node), "%s", self_name);
     result->is_leader = self_index == 0;
     if (self_index > 0)
@@ -114,6 +115,46 @@ int zkhaRunElection(zhandle_t *zh, const char *self_path, zkhaElectionResult *re
     }
 
     zfree(nodes);
+    deallocate_String_vector(&children);
+    return rc;
+}
+
+int zkhaObserveElection(zhandle_t *zh, watcher_fn watcher, void *watcher_ctx, zkhaElectionResult *result) {
+    struct String_vector children = {0};
+    int rc = zoo_wget_children(zh, server.zk_election_path, watcher, watcher_ctx, &children);
+    if (rc != ZOK) return rc;
+
+    char *leader_name = NULL;
+    for (int i = 0; i < children.count; i++) {
+        if (strncmp(children.data[i], "node-", 5)) continue;
+        if (!leader_name || strcmp(children.data[i], leader_name) < 0) leader_name = children.data[i];
+    }
+
+    memset(result, 0, sizeof(*result));
+    if (!leader_name) {
+        deallocate_String_vector(&children);
+        return ZOK;
+    }
+
+    char leader_path[512];
+    int path_len = snprintf(leader_path, sizeof(leader_path), "%s/%s", server.zk_election_path, leader_name);
+    if (path_len < 0 || (size_t)path_len >= sizeof(leader_path)) {
+        deallocate_String_vector(&children);
+        return ZBADARGUMENTS;
+    }
+
+    char metadata[1024];
+    int metadata_len = sizeof(metadata) - 1;
+    rc = zoo_get(zh, leader_path, 0, metadata, &metadata_len, NULL);
+    if (rc == ZOK) {
+        metadata[metadata_len] = '\0';
+        result->has_leader = 1;
+        if (extractJsonString(metadata, "node_id", result->leader_node_id, sizeof(result->leader_node_id)) == C_ERR ||
+            extractJsonString(metadata, "host", result->leader_host, sizeof(result->leader_host)) == C_ERR ||
+            extractJsonPort(metadata, &result->leader_port) == C_ERR)
+            rc = ZBADARGUMENTS;
+    }
+
     deallocate_String_vector(&children);
     return rc;
 }

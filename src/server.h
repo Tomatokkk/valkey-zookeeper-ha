@@ -255,6 +255,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 #ifdef BUILD_ZK_HA
 #define ZKHA_REPLICATION_DISABLED 0
 #define ZKHA_REPLICATION_VALKEY_REPLICA 1
+#define ZKHA_REPLICATION_EXTERNAL_PRIMARY 2
 #endif
 
 /* Command flags that describe ACLs categories. */

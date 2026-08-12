@@ -12,10 +12,19 @@ Leader 的普通写命令走原生本地执行路径。Follower 根据 Valkey 8.
 
 - `zk-replication-mode disabled`：只做选主、fencing 和请求转发。Leader 切换后不保证新 Leader 拥有旧 Leader 的数据。
 - `zk-replication-mode valkey-replica`：ZooKeeper Leader 调用原生接口成为 Valkey primary，Follower 跟随当前 Leader。Valkey 复制仍是异步复制，故障时存在 RPO 窗口。
+- `zk-replication-mode external-primary`：面向双中心已有主从 HA 的模式。只有中心内当前 primary 注册 ZooKeeper 临时顺序节点；replica 只观察全局 Leader，不参加竞争。中心内主从切换由外部 HA 管理，新 primary 自动注册成为候选；ZKHA 不调用 `REPLICAOF` 强制调整主从。
 - 本方案不是 Raft，不保证零 RPO，不提供强一致读，也没有多数派日志 commit。
 - `zk-forward-reads no` 时，Follower 普通读默认读本地数据；在复制模式下可能读到旧数据。
 
 ## 构建
+
+### 双中心已有主从 HA
+
+双中心部署选择 `zk-replication-mode external-primary`。六个 Valkey 进程都运行 ZKHA，但只有中心内 HA 当前确认的 primary 创建 ZooKeeper 临时顺序节点；正常情况下 ZooKeeper 候选集合只有 A、B 两个中心的当前 primary。Replica 只监听候选目录并把业务请求转发到全局 Leader。
+
+中心内 HA 必须通过原生 `REPLICAOF`/`SLAVEOF` 完成主从切换：旧 primary 降级时 ZKHA 立即关闭写闸门并撤销候选节点；新 primary 完成 `REPLICAOF NO ONE` 后自动创建新的顺序节点。候选集合为空时所有节点拒绝写入；新候选经 ZooKeeper 选为 Leader 后才打开写闸门。后加入节点得到更大的 ZooKeeper 序号，不会自动抢回现任 Leader。
+
+此模式不检查跨中心同步的新鲜度，也不执行主从切换。外部 HA 在提升 primary 前必须保证数据同步和晋升资格；否则 ZooKeeper 只能保证单写权威，不能保证新 Leader 数据最新。
 
 准备 Linux、C 编译器、Autoconf/Automake/Libtool、JDK、Maven，以及压缩包旁的 `zookeeper-release-3.8.4` 源码目录：
 
@@ -85,7 +94,7 @@ zk-forward-batch-delay-us 200
 zk-forward-request-timeout-ms 3000
 zk-forward-connect-timeout-ms 1000
 zk-forward-reconnect-delay-ms 500
-zk-replication-mode disabled
+zk-replication-mode external-primary
 ```
 
 启用 HA 时 node ID、announce endpoint 和绝对 election path 必须有效。ZooKeeper 暂时不可达不会阻止进程启动，但节点保持 fenced，绝不退化为本地可写。

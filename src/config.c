@@ -168,6 +168,7 @@ configEnum rdb_version_check_enum[] = {{"strict", RDB_VERSION_CHECK_STRICT},
 #ifdef BUILD_ZK_HA
 configEnum zkha_replication_mode_enum[] = {{"disabled", ZKHA_REPLICATION_DISABLED},
                                            {"valkey-replica", ZKHA_REPLICATION_VALKEY_REPLICA},
+                                           {"external-primary", ZKHA_REPLICATION_EXTERNAL_PRIMARY},
                                            {NULL, 0}};
 #endif
 

@@ -1,14 +1,40 @@
 #include "server.h"
+#include "zk_adapter.h"
 #include "zk_replication.h"
 
 static int replication_ready;
+static int adapter_election_eligible;
 
 void zkhaReplicationInit(void) {
     replication_ready = 0;
+    adapter_election_eligible = zkhaReplicationElectionEligible();
+}
+
+int zkhaReplicationElectionEligible(void) {
+    if (server.zk_replication_mode != ZKHA_REPLICATION_EXTERNAL_PRIMARY) return 1;
+    return server.primary_host == NULL && !server.loading;
+}
+
+void zkhaReplicationPrepareRoleChange(void) {
+    if (server.zk_replication_mode != ZKHA_REPLICATION_EXTERNAL_PRIMARY) return;
+    /* Invalidate the main-thread authority before Valkey applies REPLICAOF.
+     * Otherwise a rapid demotion/promotion could leave the old LEADER role in
+     * memory and reopen the gate before the fresh sequential node is elected. */
+    zkhaSetConnecting(zkhaSessionGeneration(), zkhaSessionId());
+    replication_ready = 0;
+    adapter_election_eligible = 0;
+    zkhaAdapterResetElectionRegistration();
 }
 
 void zkhaReplicationApplyRole(zkhaRole role, const char *leader_host, int leader_port) {
     replication_ready = 0;
+    if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY) {
+        int eligible = zkhaReplicationElectionEligible();
+        replication_ready = eligible;
+        if (role == ZK_ROLE_LEADER && eligible)
+            zkhaOpenWriteGate("external HA primary elected ZooKeeper leader");
+        return;
+    }
     if (server.zk_replication_mode == ZKHA_REPLICATION_DISABLED) {
         if (role == ZK_ROLE_LEADER) zkhaOpenWriteGate("ZooKeeper leader elected; replication coordination disabled");
         return;
@@ -33,7 +59,24 @@ void zkhaReplicationApplyRole(zkhaRole role, const char *leader_host, int leader
 }
 
 void zkhaReplicationCron(void) {
-    if (!server.zk_ha_enabled || server.zk_replication_mode == ZKHA_REPLICATION_DISABLED) return;
+    if (!server.zk_ha_enabled) return;
+    if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY) {
+        int eligible = zkhaReplicationElectionEligible();
+        if (eligible && zkhaAdapterRegistrationResetPending()) eligible = 0;
+        if (eligible != adapter_election_eligible) {
+            zkhaCloseWriteGate(eligible ? "external HA primary joining ZooKeeper election"
+                                        : "external HA demoted this node from primary");
+            adapter_election_eligible = eligible;
+            replication_ready = eligible;
+            zkhaAdapterSetElectionEligible(eligible);
+            serverLog(LL_NOTICE, "ZooKeeperHA external primary eligibility: node_id=%s eligible=%d",
+                      server.zk_node_id, eligible);
+        }
+        if (eligible && zkhaCurrentRole() == ZK_ROLE_LEADER)
+            zkhaOpenWriteGate("external HA primary remains ZooKeeper leader");
+        return;
+    }
+    if (server.zk_replication_mode == ZKHA_REPLICATION_DISABLED) return;
     if (zkhaCurrentRole() == ZK_ROLE_LEADER) {
         int ready = server.primary_host == NULL;
         if (ready && !replication_ready) zkhaOpenWriteGate("Valkey primary ready");
