@@ -3235,6 +3235,7 @@ standardConfig static_configs[] = {
     createStringConfig("zk-connect", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_connect, "127.0.0.1:2181", NULL, NULL),
     createStringConfig("zk-election-path", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_election_path, "/valkey/leader", NULL, NULL),
     createStringConfig("zk-node-id", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_node_id, "", NULL, NULL),
+    createStringConfig("zk-cluster-group", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_cluster_group, "", NULL, NULL),
     createStringConfig("zk-announce-host", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.zk_announce_host, "127.0.0.1", NULL, NULL),
 #endif
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),

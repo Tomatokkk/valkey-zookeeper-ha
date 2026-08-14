@@ -1,0 +1,36 @@
+# Copy this file for every node and change the node-specific paths, ports,
+# node ID, and announced address. All six nodes in one center share the same
+# zk-cluster-group. The other center uses a different group name but the same
+# ZooKeeper ensemble and election path.
+
+bind 0.0.0.0
+protected-mode yes
+port 7000
+daemonize yes
+pidfile /var/run/valkey/valkey-7000.pid
+logfile /var/log/valkey/valkey-7000.log
+dir /var/lib/valkey/7000
+
+cluster-enabled yes
+cluster-config-file nodes-7000.conf
+cluster-node-timeout 5000
+cluster-require-full-coverage yes
+
+zk-ha-enabled yes
+zk-connect 10.1.1.10:2181,10.2.1.10:2181,10.3.1.10:2181
+zk-session-timeout-ms 10000
+zk-election-path /valkey/global-write-cluster
+zk-cluster-group center-a
+zk-node-id center-a-node-7000
+zk-announce-host 10.1.2.10
+zk-announce-port 7000
+
+zk-forward-writes yes
+zk-forward-pool-size 4
+zk-forward-batch-max-requests 64
+zk-forward-batch-max-bytes 262144
+zk-forward-batch-delay-us 200
+zk-forward-request-timeout-ms 3000
+zk-forward-connect-timeout-ms 1000
+zk-forward-reconnect-delay-ms 500
+zk-replication-mode external-primary

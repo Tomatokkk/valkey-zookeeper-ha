@@ -1,4 +1,5 @@
 #include "server.h"
+#include "cluster.h"
 #include "zk_adapter.h"
 #include "zk_replication.h"
 
@@ -11,8 +12,23 @@ void zkhaReplicationInit(void) {
 }
 
 int zkhaReplicationElectionEligible(void) {
+    if (server.cluster_enabled) {
+        if (server.zk_replication_mode != ZKHA_REPLICATION_EXTERNAL_PRIMARY || !server.cluster)
+            return 0;
+        return getMyClusterNode() && isClusterHealthy() && getMyShardSlotCount() > 0 && !server.loading;
+    }
     if (server.zk_replication_mode != ZKHA_REPLICATION_EXTERNAL_PRIMARY) return 1;
     return server.primary_host == NULL && !server.loading;
+}
+
+int zkhaReplicationWriteEligible(void) {
+    if (server.cluster_enabled) {
+        clusterNode *myself;
+        if (!zkhaReplicationElectionEligible()) return 0;
+        myself = getMyClusterNode();
+        return myself && clusterNodeIsPrimary(myself);
+    }
+    return zkhaReplicationElectionEligible();
 }
 
 void zkhaReplicationPrepareRoleChange(void) {
@@ -29,9 +45,9 @@ void zkhaReplicationPrepareRoleChange(void) {
 void zkhaReplicationApplyRole(zkhaRole role, const char *leader_host, int leader_port) {
     replication_ready = 0;
     if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY) {
-        int eligible = zkhaReplicationElectionEligible();
-        replication_ready = eligible;
-        if (role == ZK_ROLE_LEADER && eligible)
+        int write_eligible = zkhaReplicationWriteEligible();
+        replication_ready = write_eligible;
+        if (role == ZK_ROLE_LEADER && write_eligible)
             zkhaOpenWriteGate("external HA primary elected ZooKeeper leader");
         return;
     }
@@ -61,18 +77,21 @@ void zkhaReplicationApplyRole(zkhaRole role, const char *leader_host, int leader
 void zkhaReplicationCron(void) {
     if (!server.zk_ha_enabled) return;
     if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY) {
-        int eligible = zkhaReplicationElectionEligible();
-        if (eligible && zkhaAdapterRegistrationResetPending()) eligible = 0;
-        if (eligible != adapter_election_eligible) {
-            zkhaCloseWriteGate(eligible ? "external HA primary joining ZooKeeper election"
-                                        : "external HA demoted this node from primary");
-            adapter_election_eligible = eligible;
-            replication_ready = eligible;
-            zkhaAdapterSetElectionEligible(eligible);
-            serverLog(LL_NOTICE, "ZooKeeperHA external primary eligibility: node_id=%s eligible=%d",
-                      server.zk_node_id, eligible);
+        int election_eligible = zkhaReplicationElectionEligible();
+        int write_eligible = zkhaReplicationWriteEligible();
+        if (election_eligible && zkhaAdapterRegistrationResetPending()) election_eligible = 0;
+        if (election_eligible != adapter_election_eligible) {
+            zkhaCloseWriteGate(election_eligible ? "external HA member joining ZooKeeper election"
+                                                 : "external HA member withdrawing from ZooKeeper election");
+            adapter_election_eligible = election_eligible;
+            zkhaAdapterSetElectionEligible(election_eligible);
+            serverLog(LL_NOTICE, "ZooKeeperHA external election eligibility: node_id=%s eligible=%d",
+                      server.zk_node_id, election_eligible);
         }
-        if (eligible && zkhaCurrentRole() == ZK_ROLE_LEADER)
+        replication_ready = write_eligible;
+        if (!write_eligible)
+            zkhaCloseWriteGate("local node is not a writable primary");
+        else if (zkhaCurrentRole() == ZK_ROLE_LEADER)
             zkhaOpenWriteGate("external HA primary remains ZooKeeper leader");
         return;
     }

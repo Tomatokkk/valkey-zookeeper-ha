@@ -45,3 +45,16 @@
 |---|---|---|
 | `test_ensemble_reconnect.sh` | PASS | 当前连接的一台 ZK 停止后切换到存活成员，Session、选举节点和 Leader 身份不变 |
 | `test_ensemble_session_expire.sh` | PASS | 隔离全部 ZK 时读写 fail-closed；Session 过期后生成新 Session/顺序节点并重新选举 |
+
+## 双中心 Cluster 组级选举
+
+执行 `tests/zkha/test_cluster_group.sh`，在同一台 CentOS 8 测试机启动两个相互独立的三主三从
+Valkey Cluster（共 12 个进程）：
+
+| 验证点 | 结果 |
+|---|---|
+| center-a/center-b 每组恰好一个 ZK owner 和一个全局顺序候选 | PASS |
+| 全局只选出一个 Leader group，获胜组 3 个 primary 开闸、replica 关闸 | PASS |
+| losing group 先代理到 winning seed，再由 Cluster 客户端跟随 MOVED | PASS |
+| 单分片手工 `CLUSTER FAILOVER` 后 group/顺序候选保持，写资格转移到新 primary | PASS |
+| 整个 center-a 停止后 center-b 重新当选，3 个 primary 开闸并可写 | PASS |

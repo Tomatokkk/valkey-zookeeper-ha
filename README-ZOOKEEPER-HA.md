@@ -1,10 +1,16 @@
-# Valkey 8.1.9 + ZooKeeper 3.8.4 主备抢主与写转发
+# Valkey 8.1.9 + ZooKeeper 3.8.4 节点/Cluster 组级抢主与转发
 
 这是原生 Valkey 8.1.9 的可选编译功能。ZooKeeper 只提供 Leader 选举、Leader 元数据、Session 管理和变更通知；它不复制 Valkey 数据，也不提供多数派日志提交。
 
 ## 工作方式
 
-每个节点在 `/valkey/leader` 下创建 `EPHEMERAL | SEQUENCE` 节点。序号最小者成为 ZooKeeper Leader；Follower 只对自己的前驱节点注册一次性数据 watch。角色重新计算后节点会更新自身临时节点的版本，使新 Leader endpoint 沿前驱链逐级传播，避免所有 Follower 同时监听 Leader。任何断连、Session 过期、选举节点丢失、endpoint 不可确认或 shutdown 都先关闭原子 write gate。
+Standalone 模式下每个合格节点在 `/valkey/leader` 下创建 `EPHEMERAL | SEQUENCE` 节点。序号最小者成为 ZooKeeper Leader；Follower 只对自己的前驱节点注册一次性数据 watch。角色重新计算后节点会更新自身临时节点的版本，使新 Leader endpoint 沿前驱链逐级传播，避免所有 Follower 同时监听 Leader。任何断连、Session 过期、选举节点丢失、endpoint 不可确认或 shutdown 都先关闭原子 write gate。
+
+Cluster 模式增加一层逻辑组：同一中心六个节点配置相同的 `zk-cluster-group`，健康成员先竞争
+`<zk-election-path>/groups/<group-id>` 临时 owner 锁。每个 group 只有 owner 能创建一个全局临时顺序候选，
+因此 ZooKeeper 中 A、B 两个中心始终最多各有一个正式候选，而不是 12 个节点彼此竞争。全局最小序号决定
+Leader group；获胜 group 的三个 native primary 打开写闸门，replica 只作为组成员和 Cluster 路由种子，
+不会本地执行写入。
 
 Leader 的普通非阻塞数据读写命令走原生本地执行路径。Follower 根据 Valkey 8.1.9 的命令标志分类，把普通数据读写的 `argc/argv` 编码成完整 RESP 请求，通过异步 TCP 连接池 Batch/Pipeline 到 Leader。每个客户端固定映射到一条连接，响应按连接 FIFO 返回。Pending 只保存客户端 ID；客户端提前断开后响应被安全丢弃。
 
@@ -12,7 +18,7 @@ Leader 的普通非阻塞数据读写命令走原生本地执行路径。Followe
 
 - `zk-replication-mode disabled`：只做选主、fencing 和请求转发。Leader 切换后不保证新 Leader 拥有旧 Leader 的数据。
 - `zk-replication-mode valkey-replica`：ZooKeeper Leader 调用原生接口成为 Valkey primary，Follower 跟随当前 Leader。Valkey 复制仍是异步复制，故障时存在 RPO 窗口。
-- `zk-replication-mode external-primary`：面向双中心已有主从 HA 的模式。只有中心内当前 primary 注册 ZooKeeper 临时顺序节点；replica 只观察全局 Leader，不参加竞争。中心内主从切换由外部 HA 管理，新 primary 自动注册成为候选；ZKHA 不调用 `REPLICAOF` 强制调整主从。
+- `zk-replication-mode external-primary`：面向双中心已有主从 HA 的模式。Standalone 下只有中心内当前 primary 注册；Cluster 下健康成员竞争本组唯一 owner，但只有 native primary 能开写闸门。中心内主从切换由原有 HA/Cluster 管理，ZKHA 不调用 `REPLICAOF` 强制调整拓扑。
 - 本方案不是 Raft，不保证零 RPO，也没有多数派日志 commit。ZK authority 有效时，业务数据读统一到当前 Leader，避免 Follower 本地旧读；这不等同于 Raft 的多数派线性一致性提交。
 - `zk-forward-reads` 仅为配置兼容保留；启用 ZKHA 后，Follower 的普通数据读始终代理到 Leader。
 
@@ -25,6 +31,35 @@ Leader 的普通非阻塞数据读写命令走原生本地执行路径。Followe
 中心内 HA 必须通过原生 `REPLICAOF`/`SLAVEOF` 完成主从切换：旧 primary 降级时 ZKHA 立即关闭写闸门并撤销候选节点；新 primary 完成 `REPLICAOF NO ONE` 后自动创建新的顺序节点。候选集合为空时所有节点拒绝写入；新候选经 ZooKeeper 选为 Leader 后才打开写闸门。后加入节点得到更大的 ZooKeeper 序号，不会自动抢回现任 Leader。
 
 此模式不检查跨中心同步的新鲜度，也不执行主从切换。外部 HA 在提升 primary 前必须保证数据同步和晋升资格；否则 ZooKeeper 只能保证单写权威，不能保证新 Leader 数据最新。
+
+### 双中心两个三主三从 Cluster
+
+两个 Cluster 使用同一个 `zk-election-path`，但每个中心使用不同的组名：
+
+```text
+# A 中心全部 6 个节点
+cluster-enabled yes
+zk-cluster-group center-a
+zk-replication-mode external-primary
+
+# B 中心全部 6 个节点
+cluster-enabled yes
+zk-cluster-group center-b
+zk-replication-mode external-primary
+```
+
+每个节点的 `zk-node-id`、`zk-announce-host`、`zk-announce-port` 必须唯一并可被另一中心访问。完整示例见
+[`conf/valkey-zk-cluster-node.conf.example`](conf/valkey-zk-cluster-node.conf.example)。Cluster 初始化完成且
+`cluster_state:ok` 后，所有健康成员都有资格接管本组 owner；但只有 native primary 具备写资格。分片主从切换时，
+旧 primary 立即关闸、新 primary 自动开闸，group owner 进程仍健康时，全局序号不因普通分片切换而变化。
+owner 本身退出或 Session 过期时，由其他成员接管并取得新的 ZK 序号。整个获胜 Cluster
+失去健康状态或全部退出后，它的 owner 和顺序节点删除，另一 group 才能成为全局 Leader。
+
+ZKHA 在 losing group 上先转发到 winning group 的种子 endpoint，再由标准 Valkey Cluster 返回
+`MOVED/ASK` 完成槽位定位。因此客户端必须支持 Cluster 重定向（例如 `valkey-cli -c`、开启 cluster mode 的
+客户端或集群代理）。普通非 Cluster 客户端可能直接收到 `MOVED`；当前代理池不会在内部跨多个 slot endpoint
+重排 Pipeline 响应。生产环境若要求对非 Cluster 客户端完全透明，应把 `zk-announce-host/port` 配置成集群感知
+的统一代理/VIP。
 
 准备 Linux、C 编译器、Autoconf/Automake/Libtool、JDK、Maven，以及压缩包旁的 `zookeeper-release-3.8.4` 源码目录：
 
@@ -83,6 +118,7 @@ zk-connect 127.0.0.1:2181
 zk-session-timeout-ms 10000
 zk-election-path /valkey/leader
 zk-node-id node1
+zk-cluster-group
 zk-announce-host 127.0.0.1
 zk-announce-port 6380
 zk-forward-writes yes
@@ -117,6 +153,10 @@ configuration item but no longer changes routing.
 
 启用 HA 时 node ID、announce endpoint 和绝对 election path 必须有效。ZooKeeper 暂时不可达不会阻止进程启动，但节点保持 fenced，绝不退化为本地可写。
 
+`zk-cluster-group` 默认空，仅 standalone 使用。`cluster-enabled yes` 与 ZKHA 同时启用时，该项必须为安全的
+非空组名，并且必须选择 `zk-replication-mode external-primary`；standalone 配置非空组名会拒绝启动，避免
+误把彼此独立的实例合并成一个写权威。
+
 ## 暂不支持或受限的命令
 
 为避免共享代理连接污染会话状态，启用 ZKHA 后，Leader 和 Follower 都明确拒绝当前无法安全代理的复杂类别：
@@ -124,7 +164,7 @@ configuration item but no longer changes routing.
 - MULTI/EXEC/DISCARD、WATCH/UNWATCH；
 - EVAL/EVALSHA、FCALL 及只读变体；
 - Pub/Sub、阻塞命令、MONITOR；
-- CLIENT 状态操作、HELLO/RESET、SELECT/READONLY/READWRITE/ASKING；
+- CLIENT 状态操作、HELLO/RESET、SELECT/READONLY/READWRITE；Cluster winning group 为原生槽位迁移例外允许 ASKING；
 - 跨 DB 或远端数据命令，以及非 0 DB 数据命令；
 - 模块自定义命令；
 - FLUSHDB/FLUSHALL 等明确禁止的破坏性管理写操作。
@@ -148,6 +188,12 @@ tests/zkha/run_all.sh
 ZKHA_SESSION_EXPIRE_CMD='your isolate command using $ZKHA_LEADER_PID' \
 ZKHA_SESSION_RESTORE_CMD='your restore command using $ZKHA_LEADER_PID' \
 tests/zkha/test_session_expire.sh
+```
+
+双三主三从 Cluster 组级选举、分片主从切换和整个中心切换测试：
+
+```bash
+tests/zkha/test_cluster_group.sh
 ```
 
 ## 可观测性

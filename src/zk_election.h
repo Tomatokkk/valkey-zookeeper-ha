@@ -9,6 +9,7 @@ typedef struct zkhaElectionResult {
     int is_leader;
     char election_node[512];
     char leader_node_id[128];
+    char leader_group_id[128];
     char leader_host[256];
     int leader_port;
     char predecessor[512];

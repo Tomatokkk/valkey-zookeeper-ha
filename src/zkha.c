@@ -38,7 +38,19 @@ int zkhaValidateConfig(void) {
         return C_ERR;
     }
     if (server.cluster_enabled) {
-        serverLog(LL_WARNING, "ZooKeeperHA configuration error: cluster-enabled and zk-ha-enabled cannot be combined");
+        if (!validIdentity(server.zk_cluster_group) || strlen(server.zk_cluster_group) >= 128 ||
+            pathlen + strlen(server.zk_cluster_group) + strlen("/groups/") >= 512) {
+            serverLog(LL_WARNING,
+                      "ZooKeeperHA configuration error: cluster mode requires a safe non-empty zk-cluster-group");
+            return C_ERR;
+        }
+        if (server.zk_replication_mode != ZKHA_REPLICATION_EXTERNAL_PRIMARY) {
+            serverLog(LL_WARNING,
+                      "ZooKeeperHA configuration error: cluster mode requires zk-replication-mode external-primary");
+            return C_ERR;
+        }
+    } else if (server.zk_cluster_group && server.zk_cluster_group[0]) {
+        serverLog(LL_WARNING, "ZooKeeperHA configuration error: zk-cluster-group requires cluster-enabled yes");
         return C_ERR;
     }
     return C_OK;
@@ -135,6 +147,18 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
         return 1;
     }
 
+    /* ASKING and MIGRATE are required by native Cluster slot migration. They
+     * are never sent through the shared forwarding pool, and only the current
+     * winning cluster group may execute them locally. */
+    if (server.cluster_enabled &&
+        (!strcasecmp(c->cmd->fullname, "asking") || !strcasecmp(c->cmd->fullname, "migrate"))) {
+        if (!zkhaAuthorityValid() || zkhaCurrentRole() != ZK_ROLE_LEADER) {
+            addReplyError(c, "-NOT_LEADER cluster maintenance command is allowed only in the leader group");
+            return 1;
+        }
+        return 0;
+    }
+
     const char *unsupported_reason = zkhaUnsupportedCommandReason(c);
     if (unsupported_reason) {
         addReplyErrorFormat(c, "-ZKHA_UNSUPPORTED %s is unsupported while ZooKeeper HA is enabled",
@@ -159,6 +183,11 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
     if (role == ZK_ROLE_LEADER) {
         if (!strcasecmp(c->cmd->fullname, "multi")) c->zkha_role_generation = zkhaRoleGeneration();
         if (is_write_command && !zkhaCanAcceptWrite()) {
+            /* A cluster-group owner may become a native replica after a
+             * shard failover while remaining a valid group seed. Let normal
+             * Cluster routing return MOVED to the new slot primary; the final
+             * local-write check still fences any command that does not move. */
+            if (server.cluster_enabled && !zkhaReplicationWriteEligible()) return 0;
             addReplyError(c, "-NOT_LEADER no valid leader");
             return 1;
         }
@@ -191,7 +220,7 @@ int zkhaVerifyLocalWrite(client *c, int is_write_command) {
         (!strcasecmp(c->cmd->fullname, "replicaof") || !strcasecmp(c->cmd->fullname, "slaveof")))
         return 0;
     if (server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
-        !zkhaReplicationElectionEligible()) {
+        !zkhaReplicationWriteEligible()) {
         addReplyError(c, "-NOT_LEADER local node is not external primary");
         return 1;
     }
@@ -216,12 +245,14 @@ sds zkhaAppendInfo(sds info) {
                         "zk_session_id:%llu\r\n"
                         "zk_election_path:%s\r\n"
                         "zk_election_node:%s\r\n"
+                        "zk_cluster_group:%s\r\n"
                         "zk_role:%s\r\n"
                         "zk_session_generation:%llu\r\n"
                         "zk_role_generation:%llu\r\n"
                         "zk_authority_valid:%d\r\n"
                         "zk_write_gate:%d\r\n"
                         "zk_leader_node_id:%s\r\n"
+                        "zk_leader_group_id:%s\r\n"
                         "zk_leader_host:%s\r\n"
                         "zk_leader_port:%d\r\n"
                         "zk_forward_connections:%lld\r\n"
@@ -233,12 +264,14 @@ sds zkhaAppendInfo(sds info) {
                         "zk_leader_change_total:%lld\r\n"
                         "zk_replication_mode:%s\r\n"
                         "zk_election_eligible:%d\r\n"
+                        "zk_write_eligible:%d\r\n"
                         "zk_replication_ready:%d\r\n",
                         server.zk_ha_enabled, state_name, zkhaSessionId(),
                         server.zk_election_path ? server.zk_election_path : "", zkhaElectionNode(),
+                        server.zk_cluster_group ? server.zk_cluster_group : "",
                         zkhaRoleName(zkhaCurrentRole()), (unsigned long long)zkhaSessionGeneration(),
                         (unsigned long long)zkhaRoleGeneration(), zkhaAuthorityValid(), zkhaCanAcceptWrite(),
-                        zkhaLeaderNodeId(), host, port,
+                        zkhaLeaderNodeId(), zkhaLeaderGroupId(), host, port,
                         zkhaForwarderConnectionCount(), zkhaForwarderPendingCount(), zkhaForwarderQueuedCount(),
                         zkhaForwarderBatchTotal(), zkhaForwarderBeforeSleepFlushTotal(),
                         zkhaForwarderTimeoutTotal(), zkhaLeaderChangeTotal(),
@@ -247,5 +280,6 @@ sds zkhaAppendInfo(sds info) {
                             : server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY ? "external-primary"
                                                                                               : "disabled",
                         zkhaReplicationElectionEligible(),
+                        zkhaReplicationWriteEligible(),
                         zkhaReplicationReady());
 }
