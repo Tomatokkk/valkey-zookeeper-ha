@@ -28,6 +28,7 @@ typedef struct zkhaAdapterEvent {
     int zk_error;
     char election_node[512];
     char leader_node_id[128];
+    char leader_group_id[128];
     char leader_host[256];
     int leader_port;
     char message[256];
@@ -52,6 +53,8 @@ typedef struct zkhaAdapterState {
     uint64_t session_generation;
     uint64_t connection_generation;
     char self_path[512];
+    char group_owner_path[512];
+    int group_owner;
     zkhaAdapterEvent *event_head;
     zkhaAdapterEvent *event_tail;
 } zkhaAdapterState;
@@ -101,6 +104,7 @@ static void postRole(uint64_t generation,
     event->role = result->is_leader ? ZK_ROLE_LEADER : ZK_ROLE_FOLLOWER;
     snprintf(event->election_node, sizeof(event->election_node), "%s", result->election_node);
     snprintf(event->leader_node_id, sizeof(event->leader_node_id), "%s", result->leader_node_id);
+    snprintf(event->leader_group_id, sizeof(event->leader_group_id), "%s", result->leader_group_id);
     snprintf(event->leader_host, sizeof(event->leader_host), "%s", result->leader_host);
     event->leader_port = result->leader_port;
     postEvent(event);
@@ -182,6 +186,72 @@ static void electionChildrenWatcher(zhandle_t *zh, int type, int state, const ch
     UNUSED(watcherCtx);
     if (!isCurrentHandle(zh)) return;
     if (type == ZOO_CHILD_EVENT) wakeWorker(0);
+}
+
+static void groupOwnerWatcher(zhandle_t *zh, int type, int state, const char *path, void *watcherCtx) {
+    UNUSED(state);
+    UNUSED(path);
+    UNUSED(watcherCtx);
+    if (!isCurrentHandle(zh)) return;
+    if (type == ZOO_DELETED_EVENT || type == ZOO_CHANGED_EVENT) wakeWorker(0);
+}
+
+static int ensureGroupOwnerPath(zhandle_t *zh) {
+    char owner_dir[512];
+    int n = snprintf(owner_dir, sizeof(owner_dir), "%s/groups", server.zk_election_path);
+    if (n < 0 || (size_t)n >= sizeof(owner_dir)) return ZBADARGUMENTS;
+    int rc = zkhaEnsureElectionPath(zh, owner_dir);
+    if (rc != ZOK) return rc;
+    n = snprintf(adapter.group_owner_path, sizeof(adapter.group_owner_path), "%s/%s", owner_dir,
+                 server.zk_cluster_group);
+    return n < 0 || (size_t)n >= sizeof(adapter.group_owner_path) ? ZBADARGUMENTS : ZOK;
+}
+
+/* ZooKeeper can return connection loss after successfully creating a node.
+ * Verify ephemeralOwner so a retry recognizes a lease owned by this Session. */
+static int acquireGroupOwner(zhandle_t *zh, int *owned) {
+    char metadata[256];
+    char created_path[512];
+    int n = snprintf(metadata, sizeof(metadata), "{\"node_id\":\"%s\"}", server.zk_node_id);
+    if (n < 0 || (size_t)n >= sizeof(metadata)) return ZBADARGUMENTS;
+    int rc = zoo_create(zh, adapter.group_owner_path, metadata, n, &ZOO_OPEN_ACL_UNSAFE, ZOO_EPHEMERAL,
+                        created_path, sizeof(created_path));
+    if (rc == ZOK) {
+        *owned = 1;
+        return ZOK;
+    }
+    if (rc != ZNODEEXISTS && rc != ZCONNECTIONLOSS && rc != ZOPERATIONTIMEOUT) return rc;
+
+    struct Stat stat;
+    rc = zoo_exists(zh, adapter.group_owner_path, 0, &stat);
+    if (rc != ZOK) return rc;
+    const clientid_t *client_id = zoo_client_id(zh);
+    *owned = client_id && stat.ephemeralOwner == client_id->client_id;
+    return ZOK;
+}
+
+static int releaseGroupOwner(zhandle_t *zh) {
+    if (!adapter.group_owner) return ZOK;
+    struct Stat stat;
+    int rc = zoo_exists(zh, adapter.group_owner_path, 0, &stat);
+    if (rc == ZNONODE) {
+        adapter.group_owner = 0;
+        return ZOK;
+    }
+    if (rc != ZOK) return rc;
+    const clientid_t *client_id = zoo_client_id(zh);
+    if (!client_id || stat.ephemeralOwner != client_id->client_id) {
+        /* The fixed path may have been deleted and reacquired between watch
+         * delivery and cleanup. Never delete another Session's lease. */
+        adapter.group_owner = 0;
+        return ZOK;
+    }
+    rc = zoo_delete(zh, adapter.group_owner_path, -1);
+    if (rc == ZOK || rc == ZNONODE) {
+        adapter.group_owner = 0;
+        return ZOK;
+    }
+    return rc;
 }
 
 /* Bump our ephemeral node version after every election evaluation. Successors
@@ -314,6 +384,16 @@ static void *adapterWorker(void *unused) {
             goto next_session;
         }
         adapter.self_path[0] = '\0';
+        adapter.group_owner_path[0] = '\0';
+        adapter.group_owner = 0;
+        if (server.cluster_enabled) {
+            rc = ensureGroupOwnerPath(zh);
+            if (rc != ZOK) {
+                postError(generation, rc, "unable to create cluster group owner path");
+                if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                goto next_session;
+            }
+        }
 
         while (!sessionInvalid()) {
             if (zoo_state(zh) != ZOO_CONNECTED_STATE) {
@@ -331,6 +411,12 @@ static void *adapterWorker(void *unused) {
                     }
                     adapter.self_path[0] = '\0';
                 }
+                rc = releaseGroupOwner(zh);
+                if (rc != ZOK) {
+                    postError(generation, rc, "unable to reset cluster group ownership");
+                    if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                    continue;
+                }
                 registrationResetComplete(reset_generation);
             }
             uint64_t registration_generation = registrationGeneration();
@@ -344,6 +430,12 @@ static void *adapterWorker(void *unused) {
                         continue;
                     }
                     adapter.self_path[0] = '\0';
+                }
+                rc = releaseGroupOwner(zh);
+                if (rc != ZOK) {
+                    postError(generation, rc, "unable to withdraw cluster group ownership");
+                    if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                    continue;
                 }
 
                 zkhaElectionResult observed;
@@ -366,6 +458,42 @@ static void *adapterWorker(void *unused) {
                 }
                 continue;
             }
+            if (server.cluster_enabled && !adapter.group_owner) {
+                int owned = 0;
+                rc = acquireGroupOwner(zh, &owned);
+                if (rc != ZOK) {
+                    postError(generation, rc, "unable to acquire cluster group ownership");
+                    if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                    continue;
+                }
+                if (!owned) {
+                    struct Stat owner_stat;
+                    rc = zoo_wexists(zh, adapter.group_owner_path, groupOwnerWatcher, NULL, &owner_stat);
+                    if (rc == ZNONODE) continue;
+                    if (rc != ZOK) {
+                        postError(generation, rc, "unable to watch cluster group owner");
+                        if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                        continue;
+                    }
+
+                    zkhaElectionResult observed;
+                    rc = zkhaObserveElection(zh, electionChildrenWatcher, NULL, &observed);
+                    if (rc != ZOK) {
+                        postError(generation, rc, "unable to observe election while waiting for group owner");
+                        if (waitWorker(server.zk_forward_reconnect_delay_ms)) goto stop;
+                        continue;
+                    }
+                    if (observed.has_leader)
+                        postRole(generation, connection_generation, registration_generation, &observed);
+                    else
+                        postConnecting(generation, connection_generation,
+                                       client_id ? (unsigned long long)client_id->client_id : 0);
+                    int triggered = 0;
+                    if (waitElection(&triggered)) goto stop;
+                    continue;
+                }
+                adapter.group_owner = 1;
+            }
             if (!adapter.self_path[0]) {
                 rc = zkhaCreateElectionNode(zh, adapter.self_path, sizeof(adapter.self_path));
                 if (rc != ZOK) {
@@ -387,7 +515,9 @@ static void *adapterWorker(void *unused) {
                 continue;
             }
 
-            if (!result.is_leader) {
+            /* Every non-minimum logical candidate watches its predecessor so
+             * group failover propagates without a herd on the global leader. */
+            if (result.predecessor[0]) {
                 char predecessor_data[1024];
                 int predecessor_data_len = sizeof(predecessor_data);
                 rc = zoo_wget(zh, result.predecessor, predecessorWatcher, NULL, predecessor_data,
@@ -422,6 +552,19 @@ static void *adapterWorker(void *unused) {
                     adapter.self_path[0] = '\0';
                     break;
                 }
+                if (server.cluster_enabled && adapter.group_owner) {
+                    struct Stat owner_stat;
+                    rc = zoo_exists(zh, adapter.group_owner_path, 0, &owner_stat);
+                    const clientid_t *owner_client_id = zoo_client_id(zh);
+                    if (rc == ZNONODE ||
+                        (rc == ZOK && (!owner_client_id || owner_stat.ephemeralOwner != owner_client_id->client_id))) {
+                        adapter.group_owner = 0;
+                        if (adapter.self_path[0]) zoo_delete(zh, adapter.self_path, -1);
+                        adapter.self_path[0] = '\0';
+                        break;
+                    }
+                    if (rc != ZOK) break;
+                }
                 if (rc != ZOK || triggered) break;
             }
         }
@@ -432,6 +575,8 @@ static void *adapterWorker(void *unused) {
         pthread_mutex_unlock(&adapter.mutex);
         zookeeper_close(zh);
         adapter.self_path[0] = '\0';
+        adapter.group_owner_path[0] = '\0';
+        adapter.group_owner = 0;
         if (waitWorker(server.zk_forward_reconnect_delay_ms)) break;
         continue;
 
@@ -477,7 +622,7 @@ static void adapterPipeReadable(struct aeEventLoop *eventLoop, int fd, void *cli
             if (event->connection_generation == connectionGeneration() &&
                 event->registration_generation == registrationGeneration())
                 zkhaSetRole(event->role, event->session_generation, event->election_node, event->leader_node_id,
-                            event->leader_host, event->leader_port);
+                            event->leader_group_id, event->leader_host, event->leader_port);
         } else {
             serverLog(LL_WARNING,
                       "ZooKeeperHA adapter error: node_id=%s session_generation=%llu zk_error=%d message=%s",

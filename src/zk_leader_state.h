@@ -24,6 +24,7 @@ void zkhaSetRole(zkhaRole role,
                  uint64_t session_generation,
                  const char *election_node,
                  const char *leader_node_id,
+                 const char *leader_group_id,
                  const char *leader_host,
                  int leader_port);
 void zkhaSetStopping(void);
@@ -41,6 +42,7 @@ const char *zkhaRoleName(zkhaRole role);
 unsigned long long zkhaSessionId(void);
 const char *zkhaElectionNode(void);
 const char *zkhaLeaderNodeId(void);
+const char *zkhaLeaderGroupId(void);
 long long zkhaLeaderChangeTotal(void);
 
 #endif

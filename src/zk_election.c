@@ -9,6 +9,11 @@ static int compareNodeNames(const void *a, const void *b) {
     return strcmp(*sa, *sb);
 }
 
+static const char *localCandidateGroup(void) {
+    if (server.cluster_enabled) return server.zk_cluster_group;
+    return server.zk_node_id;
+}
+
 int zkhaEnsureElectionPath(zhandle_t *zh, const char *path) {
     char current[512];
     size_t len = strlen(path);
@@ -33,9 +38,9 @@ int zkhaCreateElectionNode(zhandle_t *zh, char *created_path, size_t created_pat
     int n = snprintf(prefix, sizeof(prefix), "%s/node-", server.zk_election_path);
     if (n < 0 || (size_t)n >= sizeof(prefix)) return ZBADARGUMENTS;
     n = snprintf(metadata, sizeof(metadata),
-                 "{\"version\":1,\"node_id\":\"%s\",\"host\":\"%s\",\"port\":%d,\"pid\":%d,\"start_time\":%lld}",
-                 server.zk_node_id, server.zk_announce_host, server.zk_announce_port, (int)server.pid,
-                 (long long)server.stat_starttime);
+                 "{\"version\":2,\"node_id\":\"%s\",\"group_id\":\"%s\",\"host\":\"%s\",\"port\":%d,\"pid\":%d,\"start_time\":%lld}",
+                 server.zk_node_id, localCandidateGroup(), server.zk_announce_host, server.zk_announce_port,
+                 (int)server.pid, (long long)server.stat_starttime);
     if (n < 0 || (size_t)n >= sizeof(metadata)) return ZBADARGUMENTS;
     return zoo_create(zh, prefix, metadata, n, &ZOO_OPEN_ACL_UNSAFE, ZOO_EPHEMERAL | ZOO_SEQUENCE, created_path,
                       (int)created_path_len);
@@ -63,6 +68,19 @@ static int extractJsonPort(const char *json, int *port) {
     long value = strtol(start, &end, 10);
     if (end == start || value <= 0 || value > 65535) return C_ERR;
     *port = (int)value;
+    return C_OK;
+}
+
+static int extractLeaderMetadata(const char *metadata, zkhaElectionResult *result) {
+    if (extractJsonString(metadata, "node_id", result->leader_node_id, sizeof(result->leader_node_id)) == C_ERR ||
+        extractJsonString(metadata, "host", result->leader_host, sizeof(result->leader_host)) == C_ERR ||
+        extractJsonPort(metadata, &result->leader_port) == C_ERR)
+        return C_ERR;
+
+    /* Version 1 nodes predate logical cluster groups. Treat their node ID as
+     * a one-member group so rolling upgrades preserve standalone semantics. */
+    if (extractJsonString(metadata, "group_id", result->leader_group_id, sizeof(result->leader_group_id)) == C_ERR)
+        snprintf(result->leader_group_id, sizeof(result->leader_group_id), "%s", result->leader_node_id);
     return C_OK;
 }
 
@@ -96,7 +114,6 @@ int zkhaRunElection(zhandle_t *zh, const char *self_path, zkhaElectionResult *re
     memset(result, 0, sizeof(*result));
     result->has_leader = 1;
     snprintf(result->election_node, sizeof(result->election_node), "%s", self_name);
-    result->is_leader = self_index == 0;
     if (self_index > 0)
         snprintf(result->predecessor, sizeof(result->predecessor), "%s/%s", server.zk_election_path,
                  nodes[self_index - 1]);
@@ -108,10 +125,10 @@ int zkhaRunElection(zhandle_t *zh, const char *self_path, zkhaElectionResult *re
     rc = zoo_get(zh, leader_path, 0, metadata, &metadata_len, NULL);
     if (rc == ZOK) {
         metadata[metadata_len] = '\0';
-        if (extractJsonString(metadata, "node_id", result->leader_node_id, sizeof(result->leader_node_id)) == C_ERR ||
-            extractJsonString(metadata, "host", result->leader_host, sizeof(result->leader_host)) == C_ERR ||
-            extractJsonPort(metadata, &result->leader_port) == C_ERR)
+        if (extractLeaderMetadata(metadata, result) == C_ERR)
             rc = ZBADARGUMENTS;
+        else
+            result->is_leader = !strcmp(localCandidateGroup(), result->leader_group_id);
     }
 
     zfree(nodes);
@@ -149,10 +166,10 @@ int zkhaObserveElection(zhandle_t *zh, watcher_fn watcher, void *watcher_ctx, zk
     if (rc == ZOK) {
         metadata[metadata_len] = '\0';
         result->has_leader = 1;
-        if (extractJsonString(metadata, "node_id", result->leader_node_id, sizeof(result->leader_node_id)) == C_ERR ||
-            extractJsonString(metadata, "host", result->leader_host, sizeof(result->leader_host)) == C_ERR ||
-            extractJsonPort(metadata, &result->leader_port) == C_ERR)
+        if (extractLeaderMetadata(metadata, result) == C_ERR)
             rc = ZBADARGUMENTS;
+        else
+            result->is_leader = !strcmp(localCandidateGroup(), result->leader_group_id);
     }
 
     deallocate_String_vector(&children);

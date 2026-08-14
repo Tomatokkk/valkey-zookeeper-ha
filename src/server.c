@@ -4164,6 +4164,14 @@ int processCommand(client *c) {
         return C_OK;
     }
 
+    /* A losing ZooKeeper cluster group must forward before native Cluster
+     * redirection, otherwise clients are first sent to a slot owner in the
+     * losing center. A winning group falls through and uses normal Cluster
+     * MOVED/ASK routing below. */
+#ifdef BUILD_ZK_HA
+    if (server.cluster_enabled && !obey_client && zkhaHandleCommand(c, is_write_command, is_read_command)) return C_OK;
+#endif
+
     /* If cluster is enabled perform the cluster redirection here.
      * However we don't perform the redirection if:
      * 1) The sender of this command is our primary.
@@ -4222,7 +4230,7 @@ int processCommand(client *c) {
     }
 
 #ifdef BUILD_ZK_HA
-    if (!obey_client && zkhaHandleCommand(c, is_write_command, is_read_command)) return C_OK;
+    if (!server.cluster_enabled && !obey_client && zkhaHandleCommand(c, is_write_command, is_read_command)) return C_OK;
 #endif
 
     /* Disconnect some clients if total clients memory is too high. We do this

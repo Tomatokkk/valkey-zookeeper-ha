@@ -1629,6 +1629,7 @@ struct valkeyServer {
     int zk_session_timeout_ms;
     char *zk_election_path;
     char *zk_node_id;
+    char *zk_cluster_group;
     char *zk_announce_host;
     int zk_announce_port;
     int zk_forward_writes;

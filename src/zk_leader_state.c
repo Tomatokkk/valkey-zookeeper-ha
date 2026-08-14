@@ -16,6 +16,7 @@ typedef struct zkhaLeaderState {
     unsigned long long session_id;
     char election_node[512];
     char leader_node_id[128];
+    char leader_group_id[128];
     char leader_host[256];
     int leader_port;
     long long leader_change_total;
@@ -93,6 +94,7 @@ void zkhaSetConnecting(uint64_t session_generation, unsigned long long session_i
         int had_endpoint = state.leader_port > 0 || state.leader_host[0] != '\0';
         state.election_node[0] = '\0';
         state.leader_node_id[0] = '\0';
+        state.leader_group_id[0] = '\0';
         state.leader_host[0] = '\0';
         state.leader_port = 0;
         atomic_store_explicit(&state.role, ZK_ROLE_CONNECTING, memory_order_release);
@@ -112,27 +114,30 @@ void zkhaSetConnecting(uint64_t session_generation, unsigned long long session_i
     }
 }
 
-static int endpointChanged(const char *host, int port) {
-    return state.leader_port != port || strcmp(state.leader_host, host ? host : "") != 0;
+static int endpointChanged(const char *group_id, const char *host, int port) {
+    return state.leader_port != port || strcmp(state.leader_group_id, group_id ? group_id : "") != 0 ||
+           strcmp(state.leader_host, host ? host : "") != 0;
 }
 
 void zkhaSetRole(zkhaRole role,
                  uint64_t session_generation,
                  const char *election_node,
                  const char *leader_node_id,
+                 const char *leader_group_id,
                  const char *leader_host,
                  int leader_port) {
     if (zkhaCurrentRole() == ZK_ROLE_STOPPING) return;
     if (session_generation != zkhaSessionGeneration()) return;
-    if (role == ZK_ROLE_LEADER && server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
-        !zkhaReplicationElectionEligible()) {
+    if (role == ZK_ROLE_LEADER && !server.cluster_enabled &&
+        server.zk_replication_mode == ZKHA_REPLICATION_EXTERNAL_PRIMARY &&
+        !zkhaReplicationWriteEligible()) {
         zkhaCloseWriteGate("stale ZooKeeper leader event for non-primary node");
         return;
     }
 
     zkhaRole oldrole = zkhaCurrentRole();
     int authority_changed = !zkhaAuthorityValid();
-    int endpoint_changed = endpointChanged(leader_host, leader_port);
+    int endpoint_changed = endpointChanged(leader_group_id, leader_host, leader_port);
     if (oldrole != role || endpoint_changed || authority_changed) {
         zkhaCloseWriteGate("role or leader endpoint changed");
         atomic_fetch_add_explicit(&state.role_generation, 1, memory_order_acq_rel);
@@ -144,6 +149,7 @@ void zkhaSetRole(zkhaRole role,
 
     snprintf(state.election_node, sizeof(state.election_node), "%s", election_node ? election_node : "");
     snprintf(state.leader_node_id, sizeof(state.leader_node_id), "%s", leader_node_id ? leader_node_id : "");
+    snprintf(state.leader_group_id, sizeof(state.leader_group_id), "%s", leader_group_id ? leader_group_id : "");
     snprintf(state.leader_host, sizeof(state.leader_host), "%s", leader_host ? leader_host : "");
     state.leader_port = leader_port;
     atomic_store_explicit(&state.role, role, memory_order_release);
@@ -151,9 +157,10 @@ void zkhaSetRole(zkhaRole role,
 
     if (oldrole != role || endpoint_changed || authority_changed) {
         serverLog(LL_NOTICE,
-                  "ZooKeeperHA role update: node_id=%s role=%s session_generation=%llu role_generation=%llu election_node=%s leader=%s:%d",
+                  "ZooKeeperHA role update: node_id=%s role=%s session_generation=%llu role_generation=%llu election_node=%s leader_group=%s leader=%s:%d",
                   server.zk_node_id, zkhaRoleName(role), (unsigned long long)session_generation,
-                  (unsigned long long)zkhaRoleGeneration(), state.election_node, state.leader_host, state.leader_port);
+                  (unsigned long long)zkhaRoleGeneration(), state.election_node, state.leader_group_id,
+                  state.leader_host, state.leader_port);
         zkhaForwarderOnLeaderChange();
         zkhaReplicationApplyRole(role, state.leader_host, state.leader_port);
     }
@@ -211,6 +218,10 @@ const char *zkhaElectionNode(void) {
 
 const char *zkhaLeaderNodeId(void) {
     return state.leader_node_id;
+}
+
+const char *zkhaLeaderGroupId(void) {
+    return state.leader_group_id;
 }
 
 long long zkhaLeaderChangeTotal(void) {
