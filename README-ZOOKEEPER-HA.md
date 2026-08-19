@@ -12,7 +12,7 @@ Cluster 模式增加一层逻辑组：同一中心六个节点配置相同的 `z
 Leader group；获胜 group 的三个 native primary 打开写闸门，replica 只作为组成员和 Cluster 路由种子，
 不会本地执行写入。
 
-Leader 的普通非阻塞数据读写命令走原生本地执行路径。Follower 根据 Valkey 8.1.9 的命令标志分类，把普通数据读写的 `argc/argv` 编码成完整 RESP 请求，通过异步 TCP 连接池 Batch/Pipeline 到 Leader。每个客户端固定映射到一条连接，响应按连接 FIFO 返回。Pending 只保存客户端 ID；客户端提前断开后响应被安全丢弃。
+Leader 的普通非阻塞数据读写命令走原生本地执行路径。Follower 根据 Valkey 8.1.9 的命令标志分类，把普通数据读写的 `argc/argv` 编码成完整 RESP 请求，通过异步 TCP 连接池 Batch/Pipeline 到 Leader。`SELECT` 只修改前端客户端的 `c->db`，Pending 在入队时固化 `db_id`；每个 DB 拥有完全独立的连接池，上游连接建立、重连或 Leader 切换后必须先完成一次 `SELECT db`，收到 `+OK` 才能发送该 DB 的业务 Batch。相同客户端在每个 DB 池内固定映射到一条连接，响应按连接 FIFO 返回；已有 Pending 未完成时仍会暂挂该客户端的后续命令，避免响应越序。客户端提前断开后响应被安全丢弃。
 
 ## 一致性边界
 
@@ -133,6 +133,8 @@ zk-forward-reconnect-delay-ms 500
 zk-replication-mode external-primary
 ```
 
+`zk-forward-pool-size` 表示每个已使用 DB 的上游连接数，不是所有 DB 共用的总数。DB 池按首次业务请求延迟创建；容量规划时，单个 Follower 的上游连接上限应按“活跃 DB 数 × pool size”估算。
+
 `zk-connect` supports a ZooKeeper ensemble. Production should list every member, for example:
 
 ```text
@@ -164,13 +166,15 @@ configuration item but no longer changes routing.
 - MULTI/EXEC/DISCARD、WATCH/UNWATCH；
 - EVAL/EVALSHA、FCALL 及只读变体；
 - Pub/Sub、阻塞命令、MONITOR；
-- CLIENT 状态操作、HELLO/RESET、SELECT/READONLY/READWRITE；Cluster winning group 为原生槽位迁移例外允许 ASKING；
-- 跨 DB 或远端数据命令，以及非 0 DB 数据命令；
+- CLIENT 状态操作、HELLO/RESET、READONLY/READWRITE；Cluster winning group 为原生槽位迁移例外允许 ASKING/MIGRATE；
+- 跨 DB 或远端数据命令；
 - 模块自定义命令；
 - FLUSHDB/FLUSHALL 等明确禁止的破坏性管理写操作。
 
 INFO、CONFIG 查询等节点管理命令永远不进入代理池，按节点本地语义执行；Follower 上带标准
 `CMD_WRITE` 标志的本地管理写仍会被 write gate 拒绝。AUTH、PING、ECHO、QUIT 等无状态协议命令保留本地执行。
+
+Standalone 模式允许 `SELECT`，并按 DB 隔离转发池；不同 DB 的请求永远不会共用同一条上游连接。不同 DB 池可以并发，但单个前端客户端仍由 Pending 暂挂机制保持响应顺序。Cluster 模式只有 DB 0，非零 `SELECT` 继续由 Valkey 原生逻辑拒绝。`MOVE`、`SWAPDB` 和 `COPY ... DB` 等跨 DB 命令仍明确拒绝；Standalone 的 `MIGRATE` 也继续拒绝，只有 winning Cluster group 保留原生槽位迁移例外。
 
 当前 Leader 连接池未实现上游 ACL/TLS 握手，因此带认证或仅 TLS 的部署需要增加独立 forward-auth/TLS 配置后再启用。RESP2 与常规 RESP3 标量、Bulk、数组、Map、Set、Attribute 帧均可解析；RESP3 streamed aggregate/string 被视为无效上游响应并断开连接，避免错配。
 
@@ -182,7 +186,7 @@ tests/zkha/run_all.sh
 
 本仓库的实际构建与集成测试记录见 [`docs/zkha-test-results.md`](docs/zkha-test-results.md)。
 
-单项脚本覆盖选举、各数据结构的普通读写代理、复杂命令分类拒绝、Pipeline FIFO、Leader 退出、Pending 清理和原生复制协调。真实 Session 过期必须只隔离 Leader 到 ZooKeeper 的链路；脚本要求提供环境相关的隔离/恢复命令，未提供时返回 77（SKIP），不会把删除 znode 冒充 Session 过期：
+单项脚本覆盖选举、各数据结构的普通读写代理、复杂命令分类拒绝、Pipeline FIFO、DB 专属连接池与重连 SELECT、Leader 退出、Pending 清理和原生复制协调。真实 Session 过期必须只隔离 Leader 到 ZooKeeper 的链路；脚本要求提供环境相关的隔离/恢复命令，未提供时返回 77（SKIP），不会把删除 znode 冒充 Session 过期：
 
 ```bash
 ZKHA_SESSION_EXPIRE_CMD='your isolate command using $ZKHA_LEADER_PID' \
