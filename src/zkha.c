@@ -140,7 +140,7 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
     /* Do not let any local reply overtake an earlier asynchronous forwarded
      * reply on the same RESP connection. Once forwarding drains, re-run this
      * command through the classifier. */
-    if (zkhaForwarderHasPending(c->id)) {
+    if (c->zkha_pending_count != 0) {
         c->zkha_waiting_forward = 1;
         blockPostponeClient(c);
         return 1;

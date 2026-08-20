@@ -92,17 +92,35 @@ static zkhaForwardDbPool *lookupDbPool(int db_id, int create) {
     return db_pool;
 }
 
-static void resumeClientIfForwardingDrained(uint64_t client_id) {
-    client *c = lookupClientByID(client_id);
-    if (!c || !c->zkha_waiting_forward || zkhaForwarderHasPending(client_id)) return;
-    c->zkha_waiting_forward = 0;
-    if (c->flag.blocked && c->bstate->btype == BLOCKED_POSTPONE) unblockClient(c, 1);
+static client *pendingRequestClient(zkhaPendingRequest *request) {
+    if (request->state == ZKHA_PENDING_CANCELLED) return NULL;
+    return lookupClientByID(request->client_id);
 }
 
-static void replyPendingError(zkhaPendingRequest *request, const char *error) {
-    if (request->state == ZKHA_PENDING_CANCELLED) return;
-    client *c = lookupClientByID(request->client_id);
+static client *replyPendingError(zkhaPendingRequest *request, const char *error) {
+    client *c = pendingRequestClient(request);
     if (c) addReplyError(c, error);
+    return c;
+}
+
+/* Complete the frontend-client bookkeeping before freeing a request. A
+ * cancelled request belongs to a client that is already being destroyed, so
+ * it must never dereference or update that client again. */
+static void finishPendingRequest(zkhaPendingRequest *request, client *c) {
+    if (c) {
+        serverAssert(request->state != ZKHA_PENDING_CANCELLED);
+        serverAssert(c->zkha_pending_count > 0);
+        c->zkha_pending_count--;
+    }
+
+    serverAssert(forwarder.pending_count > 0);
+    zkhaPendingFree(request);
+    forwarder.pending_count--;
+
+    if (c && c->zkha_waiting_forward && c->zkha_pending_count == 0) {
+        c->zkha_waiting_forward = 0;
+        if (c->flag.blocked && c->bstate->btype == BLOCKED_POSTPONE) unblockClient(c, 1);
+    }
 }
 
 static void clearQueued(zkhaForwardConn *fc, const char *error, int timeout) {
@@ -111,17 +129,14 @@ static void clearQueued(zkhaForwardConn *fc, const char *error, int timeout) {
         listNode *ln = listFirst(fc->queue);
         zkhaPendingRequest *request = listNodeValue(ln);
         serverAssert(request->db_id == fc->db_id);
-        replyPendingError(request, error);
+        client *c = replyPendingError(request, error);
         size_t request_bytes = sdslen(request->request);
         fc->queued_bytes -= request_bytes;
         fc->queued_requests--;
         forwarder.queued_bytes -= request_bytes;
         forwarder.queued_requests--;
         listDelNode(fc->queue, ln);
-        uint64_t client_id = request->client_id;
-        zkhaPendingFree(request);
-        forwarder.pending_count--;
-        resumeClientIfForwardingDrained(client_id);
+        finishPendingRequest(request, c);
         cleared++;
     }
     if (timeout && cleared) forwarder.timeout_total += cleared;
@@ -138,12 +153,9 @@ static void clearPending(zkhaForwardConn *fc, const char *error, int timeout) {
         listNode *ln = listFirst(fc->pending);
         zkhaPendingRequest *request = listNodeValue(ln);
         serverAssert(request->db_id == fc->db_id);
-        replyPendingError(request, error);
+        client *c = replyPendingError(request, error);
         listDelNode(fc->pending, ln);
-        uint64_t client_id = request->client_id;
-        zkhaPendingFree(request);
-        forwarder.pending_count--;
-        resumeClientIfForwardingDrained(client_id);
+        finishPendingRequest(request, c);
         cleared++;
     }
     if (timeout && cleared) forwarder.timeout_total += cleared;
@@ -298,24 +310,19 @@ static void consumeReplies(zkhaForwardConn *fc) {
         listNode *ln = listFirst(fc->pending);
         zkhaPendingRequest *request = listNodeValue(ln);
         serverAssert(request->db_id == fc->db_id);
-        if (request->state != ZKHA_PENDING_CANCELLED) {
-            client *c = lookupClientByID(request->client_id);
-            if (c) {
-                if (request->role_generation != zkhaRoleGeneration() ||
-                    request->endpoint_generation != zkhaEndpointGeneration() ||
-                    zkhaCurrentRole() != ZK_ROLE_FOLLOWER || !zkhaAuthorityValid()) {
-                    addReplyError(c, "-NOT_LEADER leader changed");
-                } else {
-                    addReplyProto(c, fc->inbuf, (size_t)frame_len);
-                }
+        client *c = pendingRequestClient(request);
+        if (c) {
+            if (request->role_generation != zkhaRoleGeneration() ||
+                request->endpoint_generation != zkhaEndpointGeneration() ||
+                zkhaCurrentRole() != ZK_ROLE_FOLLOWER || !zkhaAuthorityValid()) {
+                addReplyError(c, "-NOT_LEADER leader changed");
+            } else {
+                addReplyProto(c, fc->inbuf, (size_t)frame_len);
             }
         }
         listDelNode(fc->pending, ln);
-        uint64_t client_id = request->client_id;
-        zkhaPendingFree(request);
-        forwarder.pending_count--;
+        finishPendingRequest(request, c);
         sdsrange(fc->inbuf, frame_len, -1);
-        resumeClientIfForwardingDrained(client_id);
     }
 }
 
@@ -442,18 +449,15 @@ static long long forwarderTimeProc(struct aeEventLoop *eventLoop, long long id, 
                 serverLog(LL_WARNING,
                           "ZooKeeperHA queued timeout: node_id=%s db=%d connection=%d client_id=%llu",
                           server.zk_node_id, fc->db_id, fc->index, (unsigned long long)request->client_id);
-                replyPendingError(request, "-NOT_LEADER request timeout");
+                client *c = replyPendingError(request, "-NOT_LEADER request timeout");
                 size_t request_bytes = sdslen(request->request);
                 fc->queued_bytes -= request_bytes;
                 fc->queued_requests--;
                 forwarder.queued_bytes -= request_bytes;
                 forwarder.queued_requests--;
                 listDelNode(fc->queue, ln);
-                uint64_t client_id = request->client_id;
-                zkhaPendingFree(request);
-                forwarder.pending_count--;
+                finishPendingRequest(request, c);
                 forwarder.timeout_total++;
-                resumeClientIfForwardingDrained(client_id);
             }
         }
     }
@@ -528,6 +532,8 @@ int zkhaForwarderEnqueue(client *c) {
                                                     server.zk_forward_request_timeout_ms);
     serverAssert(request->db_id == db_id);
     listAddNodeTail(fc->queue, request);
+    serverAssert(c->zkha_pending_count < UINT32_MAX);
+    c->zkha_pending_count++;
     fc->queued_requests++;
     fc->queued_bytes += sdslen(request->request);
     forwarder.queued_requests++;
@@ -542,31 +548,6 @@ void zkhaForwarderBeforeSleep(void) {
         !forwarder.host[0])
         return;
     dispatchReadyBatches(1);
-}
-
-int zkhaForwarderHasPending(uint64_t client_id) {
-    if (!forwarder.initialized) return 0;
-    int connection_index = (int)(client_id % (uint64_t)forwarder.pool_size);
-    listIter pool_iter;
-    listNode *pool_node;
-    listRewind(forwarder.db_pools, &pool_iter);
-    while ((pool_node = listNext(&pool_iter)) != NULL) {
-        zkhaForwardDbPool *db_pool = listNodeValue(pool_node);
-        zkhaForwardConn *fc = &db_pool->connections[connection_index];
-        listIter request_iter;
-        listNode *request_node;
-        listRewind(fc->queue, &request_iter);
-        while ((request_node = listNext(&request_iter)) != NULL) {
-            zkhaPendingRequest *request = listNodeValue(request_node);
-            if (request->client_id == client_id && request->state != ZKHA_PENDING_CANCELLED) return 1;
-        }
-        listRewind(fc->pending, &request_iter);
-        while ((request_node = listNext(&request_iter)) != NULL) {
-            zkhaPendingRequest *request = listNodeValue(request_node);
-            if (request->client_id == client_id && request->state != ZKHA_PENDING_CANCELLED) return 1;
-        }
-    }
-    return 0;
 }
 
 void zkhaForwarderCancelClient(uint64_t client_id) {

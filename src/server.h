@@ -1196,6 +1196,7 @@ typedef struct client {
     uint64_t id; /* Client incremental unique ID. */
 #ifdef BUILD_ZK_HA
     uint64_t zkha_role_generation; /* Role generation captured when MULTI starts. */
+    uint32_t zkha_pending_count; /* Forwarded requests that have not reached a terminal state. */
     uint64_t zkha_waiting_forward : 1; /* Current command waits for earlier forwarded replies. */
 #endif
     connection *conn;
