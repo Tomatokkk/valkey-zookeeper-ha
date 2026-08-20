@@ -16,6 +16,7 @@ typedef struct zkhaPendingRequest {
     mstime_t deadline;
     uint64_t role_generation;
     uint64_t endpoint_generation;
+    int db_id;
     int connection_index;
     zkhaPendingState state;
     sds request;

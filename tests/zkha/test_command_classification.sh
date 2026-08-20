@@ -44,7 +44,6 @@ for port in "$leader" "$follower"; do
     assert_unsupported "$port" UNSUBSCRIBE zkha:channel
     assert_unsupported "$port" PUBLISH zkha:channel payload
     assert_unsupported "$port" SPUBLISH zkha:channel payload
-    assert_unsupported "$port" SELECT 1
     assert_unsupported "$port" CLIENT SETNAME zkha-test
     assert_unsupported "$port" CLIENT TRACKING ON
     assert_unsupported "$port" HELLO 3
@@ -55,6 +54,11 @@ for port in "$leader" "$follower"; do
     assert_unsupported "$port" MOVE zkha:key 1
     assert_unsupported "$port" COPY zkha:key zkha:copy DB 1
 done
+
+# SELECT is frontend-local. It changes only this client connection's c->db;
+# subsequent data commands use a DB-dedicated forwarding pool.
+assert_eq "$($VALKEY_CLI -p "$leader" --raw SELECT 1)" OK
+assert_eq "$($VALKEY_CLI -p "$follower" --raw SELECT 1)" OK
 
 # Node-local protocol and administration queries remain local and usable.
 assert_eq "$($VALKEY_CLI -p "$follower" --raw PING)" PONG

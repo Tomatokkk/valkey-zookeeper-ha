@@ -8,7 +8,6 @@ void zkhaForwarderShutdown(void);
 void zkhaForwarderOnLeaderChange(void);
 void zkhaForwarderBeforeSleep(void);
 int zkhaForwarderEnqueue(client *c);
-int zkhaForwarderHasPending(uint64_t client_id);
 void zkhaForwarderCancelClient(uint64_t client_id);
 int zkhaForwarderCommandSupported(client *c);
 long long zkhaForwarderPendingCount(void);

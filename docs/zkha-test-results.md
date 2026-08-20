@@ -21,14 +21,15 @@
 
 ## 三节点集成测试
 
-执行 `tests/zkha/run_all.sh` 的最终结果为 `failed=0 skipped=1 total=9`。
+执行 `tests/zkha/run_all.sh` 的最终结果为 `failed=0 skipped=1 total=10`。
 
 | 测试 | 结果 | 验证点 |
 |---|---|---|
 | `test_election.sh` | PASS | 单 Leader、Follower fencing、角色可观测性 |
 | `test_forwarding.sh` | PASS | 字符串、Hash、List、Set、ZSet、Bitmap、HyperLogLog、Geo、Stream 等普通数据读写全部代理 Leader |
-| `test_command_classification.sh` | PASS | 阻塞、事务、脚本、Pub/Sub、连接状态、跨库和 FLUSH 命令明确拒绝；管理查询本地执行 |
+| `test_command_classification.sh` | PASS | SELECT 前端本地执行；阻塞、事务、脚本、Pub/Sub、其他连接状态、跨库和 FLUSH 命令明确拒绝；管理查询本地执行 |
 | `test_pipeline_fifo.sh` | PASS | 8 客户端、8000 条命令，Batch/Pipeline 响应保持单客户端 FIFO |
+| `test_db_forwarding.sh` | PASS | DB1/2/3 独立连接池、混合 SELECT Pipeline、连接重建重新 SELECT、Leader 切换及跨 DB 命令拒绝 |
 | `test_leader_exit.sh` | PASS | Leader 退出、存活节点选主及 endpoint 收敛 |
 | `test_session_expire.sh` | SKIP (77) | 单机未提供仅隔离 Leader 的网络命令；没有用删除 znode 冒充 Session 过期 |
 | `test_pending_cleanup.sh` | PASS | 客户端提前断开、Pending 清理 |

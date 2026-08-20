@@ -28,6 +28,7 @@ zkhaPendingRequest *zkhaPendingCreate(client *c,
     request->deadline = request->created_at + timeout_ms;
     request->role_generation = role_generation;
     request->endpoint_generation = endpoint_generation;
+    request->db_id = c->db->id;
     request->connection_index = connection_index;
     request->state = ZKHA_PENDING_BATCHED;
     request->request = zkhaSerializeRequest(c);

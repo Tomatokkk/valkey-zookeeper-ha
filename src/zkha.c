@@ -99,7 +99,6 @@ static const char *zkhaUnsupportedCommandReason(client *c) {
     if (categories & ACL_CATEGORY_SCRIPTING) return "scripting command";
     if (!strcasecmp(name, "flushdb") || !strcasecmp(name, "flushall"))
         return "destructive server command";
-    if (c->db->id != 0) return "non-zero database";
     if (!strcasecmp(name, "copy")) {
         for (int i = 3; i < c->argc; i++) {
             if (!strcasecmp(c->argv[i]->ptr, "db")) return "cross-database or remote-data command";
@@ -115,7 +114,7 @@ static const char *zkhaUnsupportedCommandReason(client *c) {
         !strcasecmp(name, "quit"))
         return NULL;
     if ((categories & ACL_CATEGORY_CONNECTION) &&
-        (strstr(name, "client|") == name || !strcasecmp(name, "select") || !strcasecmp(name, "readonly") ||
+        (strstr(name, "client|") == name || !strcasecmp(name, "readonly") ||
          !strcasecmp(name, "readwrite") || !strcasecmp(name, "asking") || !strcasecmp(name, "hello") ||
          !strcasecmp(name, "reset")))
         return "connection-state command";
@@ -141,11 +140,15 @@ int zkhaHandleCommand(client *c, int is_write_command, int is_read_command) {
     /* Do not let any local reply overtake an earlier asynchronous forwarded
      * reply on the same RESP connection. Once forwarding drains, re-run this
      * command through the classifier. */
-    if (zkhaForwarderHasPending(c->id)) {
+    if (c->zkha_pending_count != 0) {
         c->zkha_waiting_forward = 1;
         blockPostponeClient(c);
         return 1;
     }
+
+    /* SELECT changes only the frontend client's database. Forwarded data
+     * requests snapshot c->db->id and use a DB-dedicated upstream pool. */
+    if (!strcasecmp(c->cmd->fullname, "select")) return 0;
 
     /* ASKING and MIGRATE are required by native Cluster slot migration. They
      * are never sent through the shared forwarding pool, and only the current

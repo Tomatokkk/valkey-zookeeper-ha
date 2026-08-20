@@ -182,6 +182,11 @@ client *createClient(connection *conn) {
     selectDb(c, 0);
     uint64_t client_id = atomic_fetch_add_explicit(&server.next_client_id, 1, memory_order_relaxed);
     c->id = client_id;
+#ifdef BUILD_ZK_HA
+    c->zkha_role_generation = 0;
+    c->zkha_pending_count = 0;
+    c->zkha_waiting_forward = 0;
+#endif
 #ifdef LOG_REQ_RES
     reqresReset(c, 0);
     c->resp = server.client_default_resp;
